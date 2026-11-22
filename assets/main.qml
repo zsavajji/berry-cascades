@@ -108,6 +108,10 @@ Page {
         // touch keyboard's touches start from the focus, and with none they
         // reach no handler. The bars' buttons leave it.
         focusRetentionPolicyFlags: FocusRetentionPolicy.LoseToFocusable
+        // The trackpad scrolls the page and moves the focus between the bars'
+        // buttons: never a highlight round the whole window, nor a container's.
+        navigation.defaultHighlightEnabled: false
+        navigation.focusPolicy: NavigationFocusPolicy.NotFocusable
         // The trackpad (Q20) and a finger sliding on the touch keyboard (Passport)
         // scroll the page, which glides on a little after the finger lifts. The
         // keyboard's touches are its own: the trackpad's handler never sees them.
@@ -179,6 +183,7 @@ Page {
                     // Only syncPageInput gives it the focus, never a touch or a key.
                     focusPolicy: FocusPolicy.None
                     navigation.focusPolicy: NavigationFocusPolicy.NotFocusable
+                    navigation.defaultHighlightEnabled: false
                     // Kept unless another field takes it: the bars' buttons leave it.
                     focusRetentionPolicyFlags: FocusRetentionPolicy.LoseToFocusable
                     verticalAlignment: VerticalAlignment.Bottom
@@ -394,6 +399,7 @@ Page {
         // its bottom is clipped (Browser::showBars) so they show through.
         Container {
             translationY: (1 - browser.barsIn) * page.fullHeight - page.barsLift
+            navigation.focusPolicy: NavigationFocusPolicy.NotFocusable
             attachedObjects: [
                 ImplicitAnimationController {
                     propertyName: "translationY"
@@ -422,12 +428,14 @@ Page {
             Container {
                 horizontalAlignment: HorizontalAlignment.Fill
                 preferredHeight: page.fullHeight - ui.du(0.5)
+                navigation.focusPolicy: NavigationFocusPolicy.NotFocusable
                 background: Color.create("#282828")
                 layout: DockLayout {}
 
                 // Browsing: Back [address] | ⋮
                 Container {
                     visible: !browser.selecting && !page.finding
+                    navigation.focusPolicy: NavigationFocusPolicy.NotFocusable
                     horizontalAlignment: HorizontalAlignment.Fill
                     verticalAlignment: VerticalAlignment.Center
                     // Margins only space siblings, never the bar's edges: Back
@@ -473,6 +481,7 @@ Page {
                         leftPadding: ui.du(1)
                         rightPadding: ui.du(0.5)
                         minHeight: ui.du(8)
+                        navigation.focusPolicy: NavigationFocusPolicy.NotFocusable
                         background: Color.create("#191919")
                         layoutProperties: StackLayoutProperties {
                             spaceQuota: 1
