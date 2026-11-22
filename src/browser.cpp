@@ -100,7 +100,7 @@ bool isEngineSetting(const QString &key)
         || key == "scrollbars" || key == "detailedLog" || key == "adblock"
         || key == "darkPages" || key == "heap" || key == "gpu" || key == "lowEnd"
         || key == "diskCache" || key == "serviceWorkers" || key == "privacyCuts"
-        || key == "quic" || key == "http1" || key == "rasterThreads";
+        || key == "quic" || key == "http1" || key == "rasterThreads" || key == "jsSpeed";
 }
 
 // Emulation.setUserAgentOverride for a mobile Chrome on Android. The engine
@@ -529,8 +529,13 @@ QStringList Browser::engineArguments(const QString &startUrl) const
     // WebAssembly stays on its baseline compiler: tier-up recompiles hot
     // code on every core right when the page needs them (Berry's WhatsApp
     // app ships this way).
-    args << QString("--js-flags=--max-old-space-size=%1%2")
+    // Low-end mode also puts V8 in its memory-saving mode (optimize for
+    // size); switching that off cut Speedometer 3.0's time per iteration by
+    // 17% on a Passport and costs JavaScript heap (Berry Browser build 112's
+    // notes, where it is opt-in through a berry-jsflags file).
+    args << QString("--js-flags=--max-old-space-size=%1%2%3")
                 .arg(setting("heap").toInt())
+                .arg(setting("jsSpeed").toBool() ? " --no-optimize-for-size" : "")
                 .arg(setting("wasmLite").toBool() ? " --no-wasm-tier-up --wasm-lazy-validation" : "")
          << "--blink-settings=" + blink
          << "--remote-debugging-address=127.0.0.1"
@@ -538,12 +543,26 @@ QStringList Browser::engineArguments(const QString &startUrl) const
     return args;
 }
 
+// Whether this run of the engine ended for lack of memory, from the end of
+// its log: V8 prints "<--- Last few GCs --->" to stderr before it dies at its
+// heap limit, and "out of memory" when another allocation fails.
+static bool diedOfMemory(const QString &logTail)
+{
+    const QString run = logTail.mid(logTail.lastIndexOf("] starting engine:"));
+    return run.contains("Last few GCs") || run.contains("out of memory", Qt::CaseInsensitive);
+}
+
 void Browser::engineFinished(int exitCode, QProcess::ExitStatus status)
 {
+    const bool memory = !m_stopping && diedOfMemory(logTail());
     log(QString("engine exited: %1, code %2%3")
             .arg(status == QProcess::CrashExit ? "crashed" : "normal exit").arg(exitCode)
-            .arg(m_stopping ? " (restart)" : ""));
-    if (!m_stopping && m_engineState == "starting")
+            .arg(m_stopping ? " (restart)" : memory ? " (out of memory)" : ""));
+    if (memory)
+        emit message(setting("jsSpeed").toBool()
+            ? tr("The browser engine ran out of memory. Turning off Faster JavaScript in Settings uses less.")
+            : tr("The browser engine ran out of memory."));
+    else if (!m_stopping && m_engineState == "starting")
         emit message(tr("The browser engine stopped while starting. Its log is %1").arg(logPath()));
     m_probe.stop();
     m_devtools->close();
@@ -1659,7 +1678,8 @@ QVariant Browser::setting(const QString &key) const
         return m_settings.value(key, false).toBool();
     if (key == "javascript" || key == "images" || key == "suggestions"
         || key == "mobileView" || key == "gpu" || key == "lowEnd" || key == "diskCache"
-        || key == "serviceWorkers" || key == "privacyCuts" || key == "keyboardScroll" || key == "trackpadScroll")
+        || key == "serviceWorkers" || key == "privacyCuts" || key == "keyboardScroll" || key == "trackpadScroll"
+        || key == "jsSpeed")
         return m_settings.value(key, true).toBool();
     if (key == "search")
         return QString(searchEngine(m_settings.value(key, "duckduckgo").toString()).key);

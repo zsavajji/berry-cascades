@@ -48,11 +48,24 @@ built-in ad/tracker blocking (on unless `BERRY_ADBLOCK=0`). Settings →
 JavaScript off and Load images off are the biggest levers on a slow page; the
 DuckDuckGo Lite search works without JavaScript.
 
-## What needs an engine build (your toolchain)
+## What comes from the engine build
 
-The bundled engine is Berry Browser **build 106**, the newest one published
-(sw7ft/berry-browser releases), so it has the first two below. Upstream's
-`berry-v3` branch has reached build 109, but no binary has been released:
+The bundled engine is Berry Browser **build 112** (2026-11-21, the releases
+of sw7ft/chromium-for-bb10), so it has all three below. Over build 106,
+which this app bundled until 0.5.1, its release notes list: correct
+JavaScript math (`Math.sin`, `Math.pow`, `%` on non-integers and `**` could
+return wrong values until a function had run a thousand times), no stray
+`load` event for an iframe inserted and then given a URL, and a binary
+optimised at link time as well as profile-guided (Speedometer 3.0 on a
+Passport: 8% less time per iteration than build 109's engine).
+
+Build 112 still runs V8 in its memory-saving mode, and its notes measure 17%
+less time per iteration with `--js-flags=--no-optimize-for-size` (the
+JavaScript heap peaked at 154 MB on Messenger; tested on a Passport only).
+Berry's launcher reads that from a `misc/berry-jsflags` file. This app
+builds its own `--js-flags` and passes it by default: Settings → Faster
+JavaScript, to turn off on a phone that runs short of memory. Not yet
+measured on a Q10 or Classic.
 
 1. **ThinLTO (builds 95+).** 96 → 86 MB, fewer worst-case load stalls.
    Needs only GN args (`use_lld = true`, `use_thin_lto = true` on top of
@@ -64,9 +77,8 @@ The bundled engine is Berry Browser **build 106**, the newest one published
    (`chrome_pgo_phase = 1`), browse with it on a phone to collect profiles,
    merge them, and build phase 2. Runbook: `deploy/PGO.md`.
 3. Engine fixes after build 106 that the launcher cannot reach: the hang
-   detector (b7bf89c, two days after the release). The telemetry-blocklist
-   stall fix (8fd8aa0) landed the same day as the release, so it may not be
-   in it; this app does not pass that blocklist, so it is not affected.
+   detector (b7bf89c) and the telemetry-blocklist stall fix (8fd8aa0; this
+   app does not pass that blocklist, so it is not affected).
 
 To use a newer engine here, package it as Berry Browser does and point
 `tools/fetch-engine.sh` at that `.bar`. The app only depends on command-line
@@ -74,8 +86,8 @@ flags that build 84 already accepts, and on the engine's DevTools port.
 
 Berry's engine starts its DevTools server, which this app drives it
 through, only when `QNX_DEVTOOLS` is set (`shell_browser_main_parts.cc` on
-`berry-v3`; `--remote-debugging-port` alone is not enough). Builds 84 and
-106 both read it, and the app sets it.
+`berry-v3`; `--remote-debugging-port` alone is not enough). Builds 84, 106
+and 112 all read it, and the app sets it.
 
 Tried upstream and ruled out: multi-process (unstable), always-Sparkplug,
 fewer raster threads plus lower resolution against the JS stall (within

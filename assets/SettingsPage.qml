@@ -307,6 +307,12 @@ Page {
             }
             CheckBox {
                 topMargin: 20
+                text: qsTr("Faster JavaScript (uses more memory)")
+                checked: browser.setting("jsSpeed")
+                onCheckedChanged: browser.setSetting("jsSpeed", checked)
+            }
+            CheckBox {
+                topMargin: 20
                 text: qsTr("Lighter WebAssembly (less CPU while web apps start)")
                 checked: browser.setting("wasmLite")
                 onCheckedChanged: browser.setSetting("wasmLite", checked)
