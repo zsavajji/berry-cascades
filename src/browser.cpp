@@ -6,7 +6,6 @@
 #include <QFileInfo>
 #include <QTime>
 #include <QProcessEnvironment>
-#include <QThread>
 #include <QUrl>
 #include <QtCore/qmath.h>
 
@@ -27,6 +26,9 @@
 #include <errno.h>
 #include <screen/screen.h>
 
+#include <arm_neon.h>
+
+#include "blocker.h"
 #include "downloads.h"
 #include "history.h"
 
@@ -61,7 +63,8 @@ const double kRenderScales[] = {0.375, 0.5, 0.75, 1.0};
 
 // The rendering resolution a phone starts at: 3/8 from 1080 pixels up (the
 // Passport's 1440), else 1/2. It also sets how big pages look: the other
-// resolutions change the device scale factor, not the page's CSS size.
+// resolutions change the device scale factor, not the page's CSS size (only
+// the page zoom does).
 int defaultQuality(int width, int height)
 {
     return qMin(width, height) >= 1080 ? 0 : 1;
@@ -98,9 +101,9 @@ bool isEngineSetting(const QString &key)
         || key == "rotation" || key == "touchMode" || key == "javascript"
         || key == "images" || key == "fps" || key == "wasmLite"
         || key == "scrollbars" || key == "detailedLog" || key == "adblock"
-        || key == "darkPages" || key == "heap" || key == "gpu" || key == "lowEnd"
+        || key == "zoom" || key == "darkPages" || key == "heap" || key == "gpu" || key == "lowEnd"
         || key == "diskCache" || key == "serviceWorkers" || key == "privacyCuts"
-        || key == "quic" || key == "http1" || key == "rasterThreads";
+        || key == "quic" || key == "http1" || key == "rasterThreads" || key == "jsSpeed";
 }
 
 // Emulation.setUserAgentOverride for a mobile Chrome on Android. The engine
@@ -155,6 +158,13 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     , m_port(0)
     , m_width(0)
     , m_height(0)
+    , m_zoom(1.0)
+    , m_renderWidth(0)
+    , m_renderHeight(0)
+    , m_snapshotPixmap(0)
+    , m_snapshotContext(0)
+    , m_snapshotWidth(0)
+    , m_snapshotHeight(0)
     , m_stopping(false)
     , m_restartNeeded(false)
     , m_engineState("idle")
@@ -180,6 +190,8 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     , m_scrollVY(0)
     , m_iconCount(0)
 {
+    // Browser is made right after the Application, so this times the app's start.
+    m_appClock.start();
     subscribe(virtualkeyboard_get_domain());
     virtualkeyboard_request_events(0);
     QFile script(QCoreApplication::applicationDirPath() + "/assets/page.js");
@@ -187,7 +199,7 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
         m_pageScript = QString::fromUtf8(script.readAll());
 
     m_startTimer.setSingleShot(true);
-    m_startTimer.setInterval(400);
+    m_startTimer.setInterval(50);
     connect(&m_startTimer, SIGNAL(timeout()), this, SLOT(launchIfIdle()));
 
     // A swipe down from the top edge shows the title strip (Cascades' own
@@ -233,16 +245,54 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
             this, SLOT(protocolEvent(QString, QVariantMap)));
     connect(m_downloads, SIGNAL(fetch(QString, QString)), this, SLOT(fetchForDownload(QString, QString)));
     connect(m_downloads, SIGNAL(log(QString)), this, SLOT(downloadsLog(QString)));
+
+    // The blocklist's parsing and its answer to every request of the page
+    // run in a thread of their own, so the UI thread never waits on them.
+    m_blocker = new Blocker(QCoreApplication::applicationDirPath() + "/blocklist.txt", logPath());
+    m_blocker->moveToThread(&m_worker);
+    connect(&m_worker, SIGNAL(finished()), m_blocker, SLOT(deleteLater()));
+    m_worker.start();
+    // Built on the worker while the app starts, not while the engine loads its first page.
+    if (setting("adblock").toBool())
+        QMetaObject::invokeMethod(m_blocker, "load", Qt::QueuedConnection);
 }
 
 Browser::~Browser()
 {
     if (m_engine && m_engine->state() != QProcess::NotRunning) {
         m_engine->disconnect(this);
-        m_engine->terminate();
-        if (!m_engine->waitForFinished(2000))
-            m_engine->kill();
+        // An exiting app has three seconds before the system kills it, and
+        // extendTerminationTimeout() resets that to two seconds from the call
+        // (it does not add two): so it is called again before each wait of
+        // 1.5 s. Up to 6 s for the engine to close itself; a busy page can
+        // hold Page.close for seconds (a 5.5 s stall on a Classic).
+        bb::cascades::Application *app = bb::cascades::Application::instance();
+        log("app closing: asking the engine to close");
+        QElapsedTimer clock;
+        clock.start();
+        bool closed = false;
+        if (m_devtools->call("Page.close") >= 0) {
+            m_devtools->flush();
+            for (int i = 0; i < 4 && !closed; ++i) {
+                if (app)
+                    app->extendTerminationTimeout();
+                closed = m_engine->waitForFinished(1500);
+            }
+        }
+        if (!closed) {
+            if (app)
+                app->extendTerminationTimeout();
+            m_engine->terminate();
+            if (!m_engine->waitForFinished(500))
+                m_engine->kill();
+        }
+        log(QString("app closing: the engine %1 in %2 ms")
+                .arg(closed ? "closed itself" : "was stopped").arg(clock.elapsed()));
     }
+    m_worker.quit();
+    m_worker.wait();
+    if (m_snapshotPixmap)
+        screen_destroy_pixmap(m_snapshotPixmap);
 }
 
 QString Browser::windowId() const
@@ -252,8 +302,10 @@ QString Browser::windowId() const
 
 // ---- engine process ------------------------------------------------------
 
-// The web view's size in pixels. The first launch waits for the layout to
-// settle; later sizes (the keyboard, the action bar) apply at the next
+// The web view's size in pixels. The first launch waits 50 ms after the last
+// size, which lets a second size from the same layout pass win; on a Classic only
+// one size arrives, 663 ms after the app starts, and the old 400 ms was a
+// guess. Later sizes (the keyboard, the action bar) apply at the next
 // restart, since the engine cannot resize its window.
 void Browser::startEngine(int width, int height)
 {
@@ -261,8 +313,10 @@ void Browser::startEngine(int width, int height)
         return;
     m_width = width;
     m_height = height;
-    if (m_engineState == "idle")
+    if (m_engineState == "idle") {
+        log(QString("web view %1x%2 at %3 ms").arg(width).arg(height).arg(m_appClock.elapsed()));
         m_startTimer.start();
+    }
 }
 
 void Browser::launchIfIdle()
@@ -279,13 +333,23 @@ void Browser::restartEngine()
         m_pendingUrl = m_url;
     if (m_engine && m_engine->state() != QProcess::NotRunning) {
         m_stopping = true;
-        m_devtools->close();
         m_downloads->disconnectEngine();
-        m_engine->terminate();
-        QTimer::singleShot(3000, m_engine, SLOT(kill()));
+        stopEngine();
     } else if (m_width > 0) {
         launch();
     }
+}
+
+void Browser::stopEngine()
+{
+    m_stopClock.start();
+    if (m_devtools->call("Page.close") >= 0) {
+        m_devtools->flush();
+        QTimer::singleShot(3000, m_engine, SLOT(terminate()));
+    } else {
+        m_engine->terminate();
+    }
+    QTimer::singleShot(5000, m_engine, SLOT(kill()));
 }
 
 QString Browser::engineDir() const
@@ -346,10 +410,13 @@ void Browser::launch()
         return;
     }
 
+    m_zoom = setting("zoom").toInt() / 100.0;
     const int quality = setting("quality").toInt();
     const double scale = kRenderScales[quality];
     const int renderWidth = qMax(240, int(m_width * scale + 0.5));
     const int renderHeight = qMax(240, int(m_height * scale + 0.5));
+    m_renderWidth = renderWidth;
+    m_renderHeight = renderHeight;
     m_port = 9300 + (qrand() % 500);
 
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
@@ -414,9 +481,9 @@ void Browser::launch()
     m_devtools->setPort(m_port);
     QStringList args = engineArguments(startUrl);
     args.insert(args.size() - 1, QString("--remote-debugging-port=%1").arg(m_port));
-    log(QString("starting engine: view %1x%2, render %3x%4, %5 cores, %6 fps, DevTools port %7, group %8")
+    log(QString("starting engine: view %1x%2, render %3x%4, %5 cores, %6 fps, DevTools port %7, group %8, app up %9 ms")
             .arg(m_width).arg(m_height).arg(renderWidth).arg(renderHeight)
-            .arg(cores).arg(fps).arg(m_port).arg(env.value("BERRY_EMBED_GROUP")));
+            .arg(cores).arg(fps).arg(m_port).arg(env.value("BERRY_EMBED_GROUP")).arg(m_appClock.elapsed()));
     log("arguments: " + args.join(" "));
     m_engine->start(dir + "/content_shell.exe", args);
 
@@ -461,7 +528,10 @@ QStringList Browser::engineArguments(const QString &startUrl) const
          << "--no-first-run"
          << "--no-default-browser-check"
          << "--disable-component-update"
-         << "--autoplay-policy=no-user-gesture-required"
+         // Not Berry's no-user-gesture-required: media plays only after a tap or a
+         // key. Chromium still lets muted video play by itself under any policy,
+         // so assets/page.js holds that, and holds loading until play.
+         << "--autoplay-policy=user-gesture-required"
          << "--disable-accelerated-video-decode";
     // Chromium's own logging costs CPU; Settings can turn it on to diagnose.
     if (setting("detailedLog").toBool())
@@ -480,7 +550,7 @@ QStringList Browser::engineArguments(const QString &startUrl) const
          << "--disable-renderer-accessibility"
          << "--ozone-platform=qnx_screen"
          << QString("--force-device-scale-factor=%1").arg(
-                kRenderScales[setting("quality").toInt()] / kRenderScales[defaultQuality(m_width, m_height)],
+                kRenderScales[setting("quality").toInt()] / kRenderScales[defaultQuality(m_width, m_height)] * m_zoom,
                 0, 'g', 4);
     // Settings > Performance: Berry Browser's defaults, each one a choice.
     if (!setting("quic").toBool())
@@ -529,8 +599,13 @@ QStringList Browser::engineArguments(const QString &startUrl) const
     // WebAssembly stays on its baseline compiler: tier-up recompiles hot
     // code on every core right when the page needs them (Berry's WhatsApp
     // app ships this way).
-    args << QString("--js-flags=--max-old-space-size=%1%2")
+    // Low-end mode also puts V8 in its memory-saving mode (optimize for
+    // size); switching that off cut Speedometer 3.0's time per iteration by
+    // 17% on a Passport and costs JavaScript heap (Berry Browser build 112's
+    // notes, where it is opt-in through a berry-jsflags file).
+    args << QString("--js-flags=--max-old-space-size=%1%2%3")
                 .arg(setting("heap").toInt())
+                .arg(setting("jsSpeed").toBool() ? " --no-optimize-for-size" : "")
                 .arg(setting("wasmLite").toBool() ? " --no-wasm-tier-up --wasm-lazy-validation" : "")
          << "--blink-settings=" + blink
          << "--remote-debugging-address=127.0.0.1"
@@ -538,12 +613,26 @@ QStringList Browser::engineArguments(const QString &startUrl) const
     return args;
 }
 
+// Whether this run of the engine ended for lack of memory, from the end of
+// its log: V8 prints "<--- Last few GCs --->" to stderr before it dies at its
+// heap limit, and "out of memory" when another allocation fails.
+static bool diedOfMemory(const QString &logTail)
+{
+    const QString run = logTail.mid(logTail.lastIndexOf("] starting engine:"));
+    return run.contains("Last few GCs") || run.contains("out of memory", Qt::CaseInsensitive);
+}
+
 void Browser::engineFinished(int exitCode, QProcess::ExitStatus status)
 {
+    const bool memory = !m_stopping && diedOfMemory(logTail());
     log(QString("engine exited: %1, code %2%3")
             .arg(status == QProcess::CrashExit ? "crashed" : "normal exit").arg(exitCode)
-            .arg(m_stopping ? " (restart)" : ""));
-    if (!m_stopping && m_engineState == "starting")
+            .arg(m_stopping ? QString(" (restart, %1 ms after it was asked to close)").arg(m_stopClock.elapsed()) : memory ? " (out of memory)" : ""));
+    if (memory)
+        emit message(setting("jsSpeed").toBool()
+            ? tr("The browser engine ran out of memory. Turning off Faster JavaScript in Settings uses less.")
+            : tr("The browser engine ran out of memory."));
+    else if (!m_stopping && m_engineState == "starting")
         emit message(tr("The browser engine stopped while starting. Its log is %1").arg(logPath()));
     m_probe.stop();
     m_devtools->close();
@@ -622,17 +711,11 @@ void Browser::attached()
     m_devtools->call("Page.enable");
     // With Berry's own blocker (on unless misc/berry-adblock.disable), the
     // EasyList and EasyPrivacy domains: content_shell takes no proxy script,
-    // so the engine holds each request until protocolEvent() lets it go.
-    if (setting("adblock").toBool()) {
-        if (m_blocklist.isEmpty()) {
-            QFile file(QCoreApplication::applicationDirPath() + "/blocklist.txt");
-            if (file.open(QIODevice::ReadOnly))
-                m_blocklist = file.readAll().split('\n').toSet();
-            log(QString("content blocklist: %1 domains").arg(m_blocklist.size()));
-        }
-        if (!m_blocklist.isEmpty())
-            m_devtools->call("Fetch.enable");
-    }
+    // so the engine holds each request until the blocker lets it go. The
+    // blocker answers on the worker thread, over its own connection.
+    if (setting("adblock").toBool())
+        QMetaObject::invokeMethod(m_blocker, "attach", Qt::QueuedConnection,
+                                  Q_ARG(int, m_port), Q_ARG(QString, m_devtools->targetId()));
     QVariantMap binding;
     binding["name"] = QString(kBinding);
     m_devtools->call("Runtime.addBinding", binding);
@@ -741,8 +824,14 @@ void Browser::replied(int id, const QString &method, const QVariantMap &result)
             m_historyIds.append(e.toMap().value("id"));
         m_historyIndex = index;
         emit historyChanged();
-        if (index >= 0 && index < entries.size()) {
-            const QVariantMap entry = entries.at(index).toMap();
+        // Empty when out of range. Until the first page commits, the engine's
+        // only entry is Chromium's initial one, which has no address either:
+        // keep the address being loaded, or the bar empties as the engine
+        // connects.
+        const QVariantMap entry = entries.value(index).toMap();
+        if (entry.value("url").toString().isEmpty()) {
+            log("navigation history: no address yet, keeping " + m_url);
+        } else {
             m_url = entry.value("url").toString();
             m_title = entry.value("title").toString();
             emit pageChanged();
@@ -767,27 +856,7 @@ void Browser::protocolEvent(const QString &method, const QVariantMap &params)
 {
     const QString frameId = params.value("frameId").toString();
     const bool mainFrame = m_mainFrameId.isEmpty() || frameId == m_mainFrameId;
-    if (method == "Fetch.requestPaused") {
-        // A domain on the content blocklist, or under one; not pages themselves.
-        QVariantMap reply;
-        reply["requestId"] = params.value("requestId");
-        const QString host = QUrl(params.value("request").toMap().value("url").toString()).host();
-        QByteArray name = host.toLatin1();
-        bool blocked = false;
-        if (params.value("resourceType").toString() != "Document") {
-            while (!blocked && name.contains('.')) {
-                blocked = m_blocklist.contains(name);
-                name = name.mid(name.indexOf('.') + 1);
-            }
-        }
-        if (blocked) {
-            log("blocked " + host);
-            reply["errorReason"] = QString("BlockedByClient");
-            m_devtools->call("Fetch.failRequest", reply);
-        } else {
-            m_devtools->call("Fetch.continueRequest", reply);
-        }
-    } else if (method == "Page.frameStartedLoading") {
+    if (method == "Page.frameStartedLoading") {
         if (mainFrame)
             setLoading(true);
     } else if (method == "Page.frameStoppedLoading") {
@@ -931,39 +1000,88 @@ void Browser::snapshotTimedOut()
     emit snapshotReady(false);
 }
 
+// Kept between snapshots so a menu does not wait for a new 1-2 MB buffer; made
+// again only when the rendering size changes (an engine restart at another
+// quality).
+screen_buffer_t Browser::snapshotBuffer(screen_context_t context)
+{
+    if (m_snapshotPixmap && (m_snapshotContext != context || m_snapshotWidth != m_renderWidth
+                             || m_snapshotHeight != m_renderHeight)) {
+        screen_destroy_pixmap(m_snapshotPixmap);
+        m_snapshotPixmap = 0;
+    }
+    if (!m_snapshotPixmap) {
+        int format = SCREEN_FORMAT_RGBX8888;
+        int usage = SCREEN_USAGE_NATIVE | SCREEN_USAGE_READ;
+        int size[2] = {m_renderWidth, m_renderHeight};
+        if (screen_create_pixmap(&m_snapshotPixmap, context) != 0) {
+            m_snapshotPixmap = 0;
+            return 0;
+        }
+        if (screen_set_pixmap_property_iv(m_snapshotPixmap, SCREEN_PROPERTY_FORMAT, &format) != 0
+            || screen_set_pixmap_property_iv(m_snapshotPixmap, SCREEN_PROPERTY_USAGE, &usage) != 0
+            || screen_set_pixmap_property_iv(m_snapshotPixmap, SCREEN_PROPERTY_BUFFER_SIZE, size) != 0
+            || screen_create_pixmap_buffer(m_snapshotPixmap) != 0) {
+            screen_destroy_pixmap(m_snapshotPixmap);
+            m_snapshotPixmap = 0;
+            m_snapshotContext = 0;
+            m_snapshotWidth = m_snapshotHeight = 0;
+            return 0;
+        }
+        m_snapshotContext = context;
+        m_snapshotWidth = m_renderWidth;
+        m_snapshotHeight = m_renderHeight;
+    }
+    screen_buffer_t buffer = 0;
+    if (screen_get_pixmap_property_pv(m_snapshotPixmap, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)&buffer) != 0) {
+        screen_destroy_pixmap(m_snapshotPixmap);
+        m_snapshotPixmap = 0;
+        m_snapshotContext = 0;
+        m_snapshotWidth = m_snapshotHeight = 0;
+        return 0;
+    }
+    return buffer;
+}
+
 bool Browser::grabPage()
 {
     bb::cascades::ForeignWindowControl *control = qobject_cast<bb::cascades::ForeignWindowControl *>(m_pageView);
     screen_window_t window = control ? control->windowHandle() : 0;
     screen_context_t context = 0;
-    int size[2] = {0, 0};
+    // The window only shows the engine's buffer enlarged, and screen_read_window
+    // scales into the buffer it is given, so the snapshot is the render size.
+    int size[2] = {m_renderWidth, m_renderHeight};
     if (!window || screen_get_window_property_pv(window, SCREEN_PROPERTY_CONTEXT, (void **)&context) != 0
-        || !context || screen_get_window_property_iv(window, SCREEN_PROPERTY_SIZE, size) != 0
-        || size[0] <= 0 || size[1] <= 0)
+        || !context || size[0] <= 0 || size[1] <= 0)
         return false;
-    screen_pixmap_t pixmap = 0;
-    if (screen_create_pixmap(&pixmap, context) != 0)
-        return false;
-    int format = SCREEN_FORMAT_RGBX8888;
-    int usage = SCREEN_USAGE_NATIVE | SCREEN_USAGE_READ;
-    screen_buffer_t buffer = 0;
+    QElapsedTimer clock;
+    clock.start();
+    screen_buffer_t buffer = snapshotBuffer(context);
     unsigned char *pixels = 0;
     int stride = 0;
     bool ok = false;
-    if (screen_set_pixmap_property_iv(pixmap, SCREEN_PROPERTY_FORMAT, &format) == 0
-        && screen_set_pixmap_property_iv(pixmap, SCREEN_PROPERTY_USAGE, &usage) == 0
-        && screen_set_pixmap_property_iv(pixmap, SCREEN_PROPERTY_BUFFER_SIZE, size) == 0
-        && screen_create_pixmap_buffer(pixmap) == 0
-        && screen_get_pixmap_property_pv(pixmap, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)&buffer) == 0
+    if (buffer
         && screen_read_window(window, buffer, 0, 0, 0) == 0
         && screen_get_buffer_property_pv(buffer, SCREEN_PROPERTY_POINTER, (void **)&pixels) == 0
         && screen_get_buffer_property_iv(buffer, SCREEN_PROPERTY_STRIDE, &stride) == 0 && pixels) {
+        const qint64 readMs = clock.restart();
         // Screen's RGBX8888 is B, G, R, X in memory; ImageData's RGBX is R, G, B, X.
+        // The swap takes 16 pixels at a time.
         bb::ImageData image(bb::PixelFormat::RGBX, size[0], size[1]);
         for (int y = 0; y < size[1]; ++y) {
             const unsigned char *from = pixels + y * stride;
             unsigned char *to = image.pixels() + y * image.bytesPerLine();
-            for (int x = 0; x < size[0]; ++x, from += 4, to += 4) {
+            int x = 0;
+            for (; x + 16 <= size[0]; x += 16, from += 64, to += 64) {
+                const uint8x16x4_t bgrx = vld4q_u8(from);
+                uint8x16x4_t rgbx;
+                rgbx.val[0] = bgrx.val[2];
+                rgbx.val[1] = bgrx.val[1];
+                rgbx.val[2] = bgrx.val[0];
+                rgbx.val[3] = vdupq_n_u8(255);
+                vst4q_u8(to, rgbx);
+            }
+            for (; x < size[0]; ++x, from += 4, to += 4) {
                 to[0] = from[2];
                 to[1] = from[1];
                 to[2] = from[0];
@@ -971,10 +1089,11 @@ bool Browser::grabPage()
             }
         }
         ok = setSnapshot(image);
+        log(QString("page snapshot %1x%2: read %3 ms, converted %4 ms")
+                .arg(size[0]).arg(size[1]).arg(readMs).arg(clock.elapsed()));
     } else {
         log(QString("cannot read the page's window: %1").arg(strerror(errno)));
     }
-    screen_destroy_pixmap(pixmap);
     return ok;
 }
 
@@ -1408,7 +1527,7 @@ void Browser::scrollPage(double dx, double dy, bool pixels)
         log(pixels ? "touch keyboard scrolls the page" : "trackpad scrolls the page");
     }
     const double kWheelPerUnit = 4;  // too fast at 1× on a Q20
-    const double css = kRenderScales[defaultQuality(m_width, m_height)];  // CSS px per window px
+    const double css = cssPerWindowPixel();
     const double scale = setting(input + "Speed").toDouble() * (pixels ? css : kWheelPerUnit);
     const double wheelX = dx * scale;
     const double wheelY = dy * scale;
@@ -1462,9 +1581,15 @@ void Browser::glide()
         m_glideTimer.stop();
 }
 
+// CSS pixels per window pixel: the resolution-independent page size, divided by the zoom.
+double Browser::cssPerWindowPixel() const
+{
+    return kRenderScales[defaultQuality(m_width, m_height)] / m_zoom;
+}
+
 void Browser::wheel(double dx, double dy)
 {
-    const double css = kRenderScales[defaultQuality(m_width, m_height)];  // CSS px per window px
+    const double css = cssPerWindowPixel();
     QVariantMap params;
     params["type"] = QString("mouseWheel");
     params["x"] = m_width * css / 2;
@@ -1638,6 +1763,11 @@ QVariant Browser::setting(const QString &key) const
     }
     if (key == "rotation" || key == "touchMode" || key == "fps" || key == "rasterThreads")
         return m_settings.value(key, 0).toInt();
+    if (key == "zoom") {
+        // Page zoom in percent; anything but these steps is 100.
+        const int zoom = m_settings.value(key, 100).toInt();
+        return zoom == 67 || zoom == 75 || zoom == 80 || zoom == 90 || zoom == 110 || zoom == 125 ? zoom : 100;
+    }
     if (key == "heap") {
         // V8's old-space cap in MB. Above 512 the 32-bit address space,
         // shared with graphics and network, can run out (Berry's "risky").
@@ -1659,7 +1789,8 @@ QVariant Browser::setting(const QString &key) const
         return m_settings.value(key, false).toBool();
     if (key == "javascript" || key == "images" || key == "suggestions"
         || key == "mobileView" || key == "gpu" || key == "lowEnd" || key == "diskCache"
-        || key == "serviceWorkers" || key == "privacyCuts" || key == "keyboardScroll" || key == "trackpadScroll")
+        || key == "serviceWorkers" || key == "privacyCuts" || key == "keyboardScroll" || key == "trackpadScroll"
+        || key == "jsSpeed")
         return m_settings.value(key, true).toBool();
     if (key == "search")
         return QString(searchEngine(m_settings.value(key, "duckduckgo").toString()).key);

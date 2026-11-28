@@ -5,3 +5,4 @@ assets/.assets.index
 *.tar.gz
 *.bundle
 debug/
+agents-memories/

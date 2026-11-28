@@ -2,21 +2,21 @@
 # Unpacks the Chromium engine from a Berry Browser package into engine/:
 # content_shell.exe, its data files and the runtime libraries it ships with.
 # Berry Browser's packages are the releases of
-# https://github.com/sw7ft/berry-browser (build 84 is also in
-# releases/ of https://github.com/sw7ft/chromium-for-bb10).
+# https://github.com/sw7ft/chromium-for-bb10 (build 112 on) and of
+# https://github.com/sw7ft/berry-browser (up to build 106).
 #
-#   tools/fetch-engine.sh path/to/BerryBrowserV3-3.0.2-build84.bar
+#   tools/fetch-engine.sh path/to/BerryBrowserV3-3.0.2-build106.bar
 #
-# Without an argument it downloads build 106 and checks its sha256.
+# Without an argument it downloads build 114 and checks its sha256.
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-url=https://github.com/sw7ft/berry-browser/releases/download/v3.0.2-build106/BerryBrowserV3-3.0.2-build106.bar
-sum=87c2757c48725f105a35a634a9da69645481c4b75a3866d24d4182a4d98c53dc
+url=https://github.com/sw7ft/chromium-for-bb10/releases/download/v3.0.2-build114/BerryBrowserV3-3.0.2-build114.bar
+sum=6d0e6a3982639e71037e38ba13bd66e66f3d26d40ffbc870b32eb8608bd4ebff
 
 bar=${1:-}
 if [ -z "$bar" ]; then
-    bar=$repo/build/BerryBrowserV3-3.0.2-build106.bar
+    bar=$repo/build/BerryBrowserV3-3.0.2-build114.bar
     mkdir -p "$repo/build"
     [ -f "$bar" ] || curl -fL -o "$bar" "$url"
     [ "$(sha256sum "$bar" | cut -d' ' -f1)" = "$sum" ] || {

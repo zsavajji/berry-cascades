@@ -3,7 +3,7 @@
 (Formerly Berry Cascades.) A web browser for BlackBerry 10 with a native Cascades interface in the style
 of the stock browser, on top of the Chromium engine that
 [chromium-for-bb10](https://github.com/sw7ft/chromium-for-bb10) ports to
-QNX (Berry Browser's `content_shell`, build 106: Chromium 120).
+QNX (Berry Browser's `content_shell`, build 114: Chromium 120).
 
 Berry Browser draws its own toolbar with Skia inside the engine. ChromeBerry
 runs the same engine with that toolbar off and puts Cascades around it
@@ -44,8 +44,14 @@ bar and Cascades clips it where the bars lie over it.
   about 100,000, taken when the app is built (`tools/fetch-blocklist.py`).
   content_shell takes no proxy settings (no `--proxy-pac-url`), so the
   engine holds each request (DevTools `Fetch`) until the app has checked its
-  host and failed it or let it go. Only rules for whole domains apply, and a
-  page itself is never blocked, only what it loads.
+  host and failed it or let it go. The check runs on a thread of its own with
+  its own DevTools connection, so requests never wait for the interface.
+  Only rules for whole domains apply, and a page itself is never blocked,
+  only what it loads.
+- **No autoplay**: video and audio play only after a tap on them, and a
+  page's `<video>` and `<audio>` load nothing before that. Players that fetch
+  their video with their own script (YouTube, many news sites) may still
+  fetch its first seconds, but do not play it.
 - **Find in page**, with the number of matches and previous/next.
 - **Paste** into the page's focused field (a button appears in the bar
   while one is focused).
@@ -79,7 +85,9 @@ bar and Cascades clips it where the bars lie over it.
   engine build, so the page script sets `overscroll-behavior-x: none` on the
   page's root, which Chromium honours; Browser re-applies it after every
   load so it holds with JavaScript off too.
-- **Settings**: search engine, home page, suggestions, swipe navigation,
+- **Settings**: search engine, page zoom (67% to 125%, as in desktop
+  Chrome: pages lay out in more or fewer CSS pixels, not bigger text), home
+  page, suggestions, swipe navigation,
   keyboard or trackpad scrolling and its speed (shown on a Passport or a
   Classic), desktop sites,
   JavaScript, images, the engine's ad and tracker blocker (its switch file,
@@ -102,8 +110,8 @@ Not carried over: HTTP authentication and saved passwords, and page width.
 
 See [docs/SPEED.md](docs/SPEED.md): what limits the Krait phones, what the app
 does about it (the image-decode budget,
-CPU-aware raster threads and frame cap, lighter WebAssembly), and what is
-left for an engine build (ThinLTO, PGO).
+CPU-aware raster threads and frame cap, lighter WebAssembly), and what the
+engine build brings (ThinLTO, PGO).
 
 ## How it works
 
@@ -159,8 +167,8 @@ left for an engine build (ThinLTO, PGO).
 This repository is the app; the engine comes from elsewhere:
 
 - **The binary**: Berry Browser's `content_shell`, from the releases of
-  [sw7ft/berry-browser](https://github.com/sw7ft/berry-browser) (build 106),
-  fetched and checked by `tools/fetch-engine.sh`.
+  [sw7ft/chromium-for-bb10](https://github.com/sw7ft/chromium-for-bb10/releases)
+  (build 114), fetched and checked by `tools/fetch-engine.sh`.
 - **The port**: Chromium for QNX/BB10, sw7ft's
   [chromium-for-bb10](https://github.com/sw7ft/chromium-for-bb10). This
   repository's history began as a branch of a fork of it.
@@ -183,11 +191,11 @@ tools/build.sh
 ```
 
 `tools/build.sh` first runs `tools/fetch-engine.sh`, which downloads Berry
-Browser build 106 from [sw7ft/berry-browser](https://github.com/sw7ft/berry-browser)'s
+Browser build 114 from [sw7ft/chromium-for-bb10](https://github.com/sw7ft/chromium-for-bb10/releases)'s
 releases, checks its sha256, and unpacks the engine into `engine/`. To use a `.bar` you already have:
 
 ```sh
-tools/fetch-engine.sh path/to/BerryBrowserV3-3.0.2-build84.bar
+tools/fetch-engine.sh path/to/BerryBrowserV3-3.0.2-build106.bar
 ```
 
 [blackberry10-toolchain](https://github.com/XIAZY/blackberry10-toolchain)'s

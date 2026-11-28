@@ -40,6 +40,10 @@ app avoids it where it has to be quick.
 | **Lists load only while their sheet is open** (history, bookmarks, tabs, downloads) | They were rebuilt on every page visit and download-progress event, on the UI thread, while the page loaded. | — |
 | **Snapshot of the page under the menus and the address**, read from the engine's window (`screen_read_window`) and handed to Cascades as pixels | The engine window must be hidden under Cascades UI; a picture of it keeps the stock look. `Page.captureScreenshot` (still the fallback) waited for the stalled main thread, so menus opened over a blank page. | — |
 | **Trackpad scrolling as a mouse wheel** (`Input.dispatchMouseEvent`) | The compositor scrolls it off the main thread, so it moves during stalls; `window.scrollBy` would wait for them. | — |
+| **Content blocklist on a worker thread** (0.6.0), with its own DevTools connection (`src/blocker.cpp`) | The engine holds every request until the blocklist has checked it. On the UI thread each one waited for whatever the interface was doing, and the UI thread parsed it; the 1.8 MB list also loaded there, just as the first page appeared. The list is now built while the app starts, before the engine loads its first page (`content blocklist: … in N ms`). | — |
+| **Snapshot at the engine's render size, into a pixmap kept between snapshots, pixels swapped with NEON** (0.6.0); the log gives read and convert times (`page snapshot …`) | The menus and the address open only once the snapshot is ready. On a Classic at the window's 720×694 it took 31–120 ms (0.6.0.69), and 19 ms at 540×521 (0.6.0.71); the window only shows the 540×521 (or 360×347) render enlarged. | — |
+| **History saved on a pool thread; the History sheet filtered in C++** (0.6.0) | Saving up to 1,000 entries as JSON, 2 s after each page, ran on the UI thread; the sheet handed all of them to QML on every key typed in its filter. | — |
+| **A faster start** (0.6.0): history read on a pool thread, the Settings sheet built when first opened, the engine launched 50 ms after the web view's last size instead of 400 ms | The first two ran on the UI thread before the first frame: the JSON of up to 1,000 entries, and about 400 lines of Settings controls. On a Classic only one size arrives (663 ms after the app starts), so the 400 ms were pure delay (0.6.0.71's log: engine at 1,086 ms). | — |
 
 Already on before 0.3.0 (Berry's launcher defaults): GPU rasterization,
 low-end device mode, accessibility off, a 256 MB HTTP and media cache, mobile
@@ -48,11 +52,35 @@ built-in ad/tracker blocking (on unless `BERRY_ADBLOCK=0`). Settings →
 JavaScript off and Load images off are the biggest levers on a slow page; the
 DuckDuckGo Lite search works without JavaScript.
 
-## What needs an engine build (your toolchain)
+## What comes from the engine build
 
-The bundled engine is Berry Browser **build 106**, the newest one published
-(sw7ft/berry-browser releases), so it has the first two below. Upstream's
-`berry-v3` branch has reached build 109, but no binary has been released:
+The bundled engine is Berry Browser **build 114** (2026-11-24, the releases
+of sw7ft/chromium-for-bb10), so it has all three below. Over build 112, its
+release notes list: no more `posix_madvise(POSIX_MADV_DONTNEED)` on freed
+memory, which on BB10 returns nothing, costs about 5 ms per 256 KB and makes
+the memory slower to touch afterwards (Speedometer 3.0, ten DOM-heavy suites
+on a Passport: 9.8% less time per iteration; a repeat Amazon search page
+about 30% faster, less certain); zero-filled allocations such as
+`new Uint8Array(n)` that could hold another page's freed data (every earlier
+build); and a crash on text selection. This app keeps selecting with its own
+script (`assets/page.js`), so the engine's new long-press Cut / Copy / Paste
+menu and Share target are not what it uses.
+
+Over build 106,
+which this app bundled until 0.5.1, its release notes list: correct
+JavaScript math (`Math.sin`, `Math.pow`, `%` on non-integers and `**` could
+return wrong values until a function had run a thousand times), no stray
+`load` event for an iframe inserted and then given a URL, and a binary
+optimised at link time as well as profile-guided (Speedometer 3.0 on a
+Passport: 8% less time per iteration than build 109's engine).
+
+Build 112 still runs V8 in its memory-saving mode, and its notes measure 17%
+less time per iteration with `--js-flags=--no-optimize-for-size` (the
+JavaScript heap peaked at 154 MB on Messenger; tested on a Passport only).
+Berry's launcher reads that from a `misc/berry-jsflags` file. This app
+builds its own `--js-flags` and passes it by default: Settings → Faster
+JavaScript, to turn off on a phone that runs short of memory. Not yet
+measured on a Q10 or Classic.
 
 1. **ThinLTO (builds 95+).** 96 → 86 MB, fewer worst-case load stalls.
    Needs only GN args (`use_lld = true`, `use_thin_lto = true` on top of
@@ -64,9 +92,8 @@ The bundled engine is Berry Browser **build 106**, the newest one published
    (`chrome_pgo_phase = 1`), browse with it on a phone to collect profiles,
    merge them, and build phase 2. Runbook: `deploy/PGO.md`.
 3. Engine fixes after build 106 that the launcher cannot reach: the hang
-   detector (b7bf89c, two days after the release). The telemetry-blocklist
-   stall fix (8fd8aa0) landed the same day as the release, so it may not be
-   in it; this app does not pass that blocklist, so it is not affected.
+   detector (b7bf89c) and the telemetry-blocklist stall fix (8fd8aa0; this
+   app does not pass that blocklist, so it is not affected).
 
 To use a newer engine here, package it as Berry Browser does and point
 `tools/fetch-engine.sh` at that `.bar`. The app only depends on command-line
@@ -74,8 +101,8 @@ flags that build 84 already accepts, and on the engine's DevTools port.
 
 Berry's engine starts its DevTools server, which this app drives it
 through, only when `QNX_DEVTOOLS` is set (`shell_browser_main_parts.cc` on
-`berry-v3`; `--remote-debugging-port` alone is not enough). Builds 84 and
-106 both read it, and the app sets it.
+`berry-v3`; `--remote-debugging-port` alone is not enough). Builds 84, 106,
+112 and 114 all read it, and the app sets it.
 
 Tried upstream and ruled out: multi-process (unstable), always-Sparkplug,
 fewer raster threads plus lower resolution against the JS stall (within
