@@ -7,16 +7,16 @@
 #
 #   tools/fetch-engine.sh path/to/BerryBrowserV3-3.0.2-build106.bar
 #
-# Without an argument it downloads build 112 and checks its sha256.
+# Without an argument it downloads build 114 and checks its sha256.
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
-url=https://github.com/sw7ft/chromium-for-bb10/releases/download/v3.0.2-build112/BerryBrowserV3-3.0.2-build112.bar
-sum=e4d5140951beb65f2ebc90e42369c1cd697d7d93138c5eb7a107d9cf1bc9c411
+url=https://github.com/sw7ft/chromium-for-bb10/releases/download/v3.0.2-build114/BerryBrowserV3-3.0.2-build114.bar
+sum=6d0e6a3982639e71037e38ba13bd66e66f3d26d40ffbc870b32eb8608bd4ebff
 
 bar=${1:-}
 if [ -z "$bar" ]; then
-    bar=$repo/build/BerryBrowserV3-3.0.2-build112.bar
+    bar=$repo/build/BerryBrowserV3-3.0.2-build114.bar
     mkdir -p "$repo/build"
     [ -f "$bar" ] || curl -fL -o "$bar" "$url"
     [ "$(sha256sum "$bar" | cut -d' ' -f1)" = "$sum" ] || {

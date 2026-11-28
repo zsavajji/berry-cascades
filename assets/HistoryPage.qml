@@ -20,26 +20,7 @@ Page {
     }
 
     function reload() {
-        var words = filter.text.toLowerCase().split(" ")
-        var rows = []
-        var entries = history.entries
-        for (var i = 0; i < entries.length && rows.length < 300; ++i) {
-            var e = entries[i]
-            var hay = (e.url + " " + e.title).toLowerCase()
-            var all = true
-            for (var w = 0; w < words.length; ++w) {
-                if (words[w] && hay.indexOf(words[w]) < 0) {
-                    all = false
-                    break
-                }
-            }
-            if (all)
-                rows.push({
-                    title: e.title ? e.title : e.url,
-                    url: e.url,
-                    when: Qt.formatDateTime(new Date(e.time), "d MMM hh:mm")
-                })
-        }
+        var rows = history.rows(filter.text, 300)
         historyModel.clear()
         historyModel.append(rows)
         count = rows.length

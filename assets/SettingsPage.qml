@@ -50,6 +50,24 @@ Page {
                 onCreationCompleted: selectByValue(searchDropDown, browser.setting("search"))
                 onSelectedValueChanged: browser.setSetting("search", selectedValue)
             }
+            DropDown {
+                title: qsTr("Page zoom")
+                Option { text: "67%"; value: 67 }
+                Option { text: "75%"; value: 75 }
+                Option { text: "80%"; value: 80 }
+                Option { text: "90%"; value: 90 }
+                Option { text: qsTr("100% (default)"); value: 100 }
+                Option { text: "110%"; value: 110 }
+                Option { text: "125%"; value: 125 }
+                id: zoomDropDown
+                onCreationCompleted: selectByValue(zoomDropDown, browser.setting("zoom"))
+                onSelectedValueChanged: browser.setSetting("zoom", selectedValue)
+            }
+            Label {
+                text: qsTr("As zoom in a desktop browser: below 100% pages are laid out wider, so more fits on the screen. Applies when the engine restarts.")
+                multiline: true
+                textStyle.base: SystemDefaults.TextStyles.SubtitleText
+            }
             Label {
                 text: qsTr("Home page (empty for the start page)")
                 topMargin: 20

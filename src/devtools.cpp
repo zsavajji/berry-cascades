@@ -181,6 +181,12 @@ void DevTools::close()
     }
 }
 
+void DevTools::flush()
+{
+    if (m_ws)
+        m_ws->flush();
+}
+
 bool DevTools::isAttached() const
 {
     return m_ws && m_handshaken;

@@ -3,7 +3,7 @@
     <id>io.github.zsavajji.chromeberry</id>
     <name>ChromeBerry</name>
     <versionNumber>0.6.0</versionNumber>
-    <buildId>66</buildId>
+    <buildId>76</buildId>
     <description>A Cascades web browser on Berry Browser's Chromium engine.</description>
     <author>zsavajji</author>
 

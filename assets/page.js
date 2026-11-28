@@ -31,6 +31,81 @@
     return window;
   };
 
+  // ---- media: nothing plays or loads before a tap ------------------------
+
+  // The engine refuses unmuted autoplay (--autoplay-policy=user-gesture-required)
+  // but plays muted video by itself and loads media as soon as it is on the
+  // page; here media plays only right after a tap or a key (transient user
+  // activation) and loads nothing before it (preload "none", no autoplay).
+  // Players that fetch their video with their own script (MediaSource: YouTube,
+  // many news players) may still fetch its first parts.
+
+  function activated() {
+    return !navigator.userActivation || navigator.userActivation.isActive;
+  }
+
+  // preload "none" waits for play(); autoplay would load and play anyway.
+  function holdMedia(el) {
+    el.setAttribute("preload", "none");
+    if (!activated()) el.removeAttribute("autoplay");
+  }
+
+  function holdMediaIn(node) {
+    if (node.nodeType !== 1) return;
+    if (node instanceof HTMLMediaElement) holdMedia(node);
+    else if (node.firstElementChild) {
+      var found = node.querySelectorAll("video, audio");
+      for (var i = 0; i < found.length; i++) holdMedia(found[i]);
+    }
+  }
+
+  if (window.HTMLMediaElement) {
+    var media = HTMLMediaElement.prototype;
+    var realPlay = media.play;
+    media.play = function () {
+      if (activated()) return realPlay.apply(this, arguments);
+      return Promise.reject(new DOMException("Media plays only after a tap", "NotAllowedError"));
+    };
+    // An address set from a script: held before the element starts loading it.
+    var src = Object.getOwnPropertyDescriptor(media, "src");
+    Object.defineProperty(media, "src", {
+      configurable: true, enumerable: src.enumerable, get: src.get,
+      set: function (v) { holdMedia(this); src.set.call(this, v); }
+    });
+    var autoplay = Object.getOwnPropertyDescriptor(media, "autoplay");
+    Object.defineProperty(media, "autoplay", {
+      configurable: true, enumerable: autoplay.enumerable, get: autoplay.get,
+      set: function (v) { if (activated()) autoplay.set.call(this, v); }
+    });
+    // new Audio(url) sets preload "auto" and starts loading at once.
+    var RealAudio = window.Audio;
+    if (RealAudio) {
+      window.Audio = function (url) {
+        var a = new RealAudio();
+        holdMedia(a);
+        if (url !== undefined) a.src = url;
+        return a;
+      };
+      window.Audio.prototype = RealAudio.prototype;
+    }
+    // Media in the page's HTML or added to it: an element starts loading in
+    // a task after it is inserted, and this runs before that task.
+    new MutationObserver(function (records) {
+      for (var r = 0; r < records.length; r++) {
+        var added = records[r].addedNodes;
+        for (var n = 0; n < added.length; n++) holdMediaIn(added[n]);
+      }
+    }).observe(document, {childList: true, subtree: true});
+    // The very first page after an engine start gets this script after it
+    // loaded, so what is already there is held once now.
+    if (document.documentElement) holdMediaIn(document.documentElement);
+    // Whatever still starts by itself stops (media events do not bubble,
+    // but they reach a capturing listener).
+    document.addEventListener("play", function (e) {
+      if (e.target instanceof HTMLMediaElement && !activated()) e.target.pause();
+    }, true);
+  }
+
   // ---- swipe to go back/forward ----------------------------------------
   // The engine turns a horizontal overscroll into Back/Forward unless the
   // page's root says overscroll-behavior-x: none. Off unless Settings turns

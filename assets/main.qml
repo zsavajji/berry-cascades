@@ -825,7 +825,14 @@ Page {
             shortcuts: Shortcut { key: "E"; enabled: page.menuKeys }
             title: qsTr("Settings")
             imageSource: "asset:///images/settings.png"
-            onTriggered: settingsSheet.open()
+            onTriggered: {
+                if (!settingsSheet.content) {
+                    var settings = settingsPageDefinition.createObject()
+                    settings.done.connect(function () { settingsSheet.close() })
+                    settingsSheet.content = settings
+                }
+                settingsSheet.open()
+            }
         },
         ActionItem {
             id: actRestart
@@ -919,9 +926,11 @@ Page {
         },
         Sheet {
             id: settingsSheet
-            content: SettingsPage {
-                onDone: settingsSheet.close()
-            }
+        },
+        // Its 400 lines of controls are built on first open, not at every start.
+        ComponentDefinition {
+            id: settingsPageDefinition
+            source: "SettingsPage.qml"
         },
         Timer {
             id: menuTimer

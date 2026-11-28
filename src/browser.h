@@ -6,13 +6,14 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
-#include <QSet>
 #include <QSettings>
 #include <QStringList>
+#include <QThread>
 #include <QTimer>
 #include <QVariant>
 
 #include <bb/AbstractBpsEventHandler>
+#include <screen/screen.h>
 
 #include "devtools.h"
 
@@ -27,6 +28,7 @@ class InvokeRequest;
 }
 }
 
+class Blocker;
 class Downloads;
 class History;
 
@@ -216,6 +218,11 @@ private slots:
     void downloadsLog(const QString &line) { log("downloads: " + line); }
 
 private:
+    // content_shell dies at once on SIGTERM and loses what it has not written yet (cookies go to disk in
+    // batches, about every 30 s). Page.close closes the page as its window would be, and content_shell
+    // quits in order when its last window closes (Browser.close is Chrome's, not in this engine: "wasn't
+    // found"). Terminate and kill are for an engine that does not close itself.
+    void stopEngine();
     void launch();
     void setEngineState(const QString &state);
     void setLoading(bool loading);
@@ -230,6 +237,7 @@ private:
     void rememberPage();
     void setPageClip(int top, int bottom);
     bool grabPage();
+    screen_buffer_t snapshotBuffer(screen_context_t context);
     bool setSnapshot(const bb::ImageData &image);
     void saveIcon(const QString &dataUrl);
     void setIcon(const QString &icon);
@@ -239,6 +247,7 @@ private:
     void log(const QString &line) const;
     void event(bps_event_t *event);
     QStringList engineArguments(const QString &startUrl) const;
+    double cssPerWindowPixel() const;
 
     History *m_history;
     Downloads *m_downloads;
@@ -253,7 +262,15 @@ private:
     int m_port;
     int m_width;
     int m_height;
+    double m_zoom;  // the page zoom the running engine started with
+    int m_renderWidth;
+    int m_renderHeight;
+    screen_pixmap_t m_snapshotPixmap;
+    screen_context_t m_snapshotContext;
+    int m_snapshotWidth;
+    int m_snapshotHeight;
     bool m_stopping;
+    QElapsedTimer m_stopClock;
     bool m_restartNeeded;
 
     QString m_engineState;
@@ -282,6 +299,7 @@ private:
     QPointer<QObject> m_pageView;
     int m_titleHeight, m_slimHeight, m_fullHeight, m_barsLift;
     double m_barsIn, m_titleIn, m_barsFrom, m_titleFrom, m_barsTo, m_titleTo;
+    QElapsedTimer m_appClock;
     QElapsedTimer m_barsClock;
     QTimer m_barsTimer;
     bool m_keyboardShown;
@@ -293,8 +311,10 @@ private:
     QTimer m_glideTimer;
     double m_scrollVX, m_scrollVY;
 
-    // The content blocklist's domains (blocklist.txt, tools/fetch-blocklist.py).
-    QSet<QByteArray> m_blocklist;
+    // The content blocklist (blocklist.txt, tools/fetch-blocklist.py) works in
+    // its own thread, on its own DevTools connection.
+    QThread m_worker;
+    Blocker *m_blocker;
     QString m_icon;
     int m_iconCount;
 };

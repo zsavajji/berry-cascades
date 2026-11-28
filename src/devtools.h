@@ -29,6 +29,8 @@ public:
     void attach(const QString &targetId);
     void attachBrowser(const QString &webSocketUrl);
     void close();
+    // Sends what waits on the socket now; used before the engine is stopped, and at exit, when no event loop runs.
+    void flush();
     bool isAttached() const;
     bool isConnecting() const;
     QString targetId() const { return m_targetId; }
