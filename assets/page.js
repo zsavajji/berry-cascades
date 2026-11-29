@@ -31,6 +31,25 @@
     return window;
   };
 
+  // ---- no passkeys ------------------------------------------------------
+
+  // The phone has no authenticator, but the engine still says WebAuthn is
+  // there, so sites push passkeys. Without PublicKeyCredential they see no
+  // WebAuthn and offer a password or a code instead. Sites that ask for one
+  // anyway get NotSupportedError; other credentials (passwords) still work.
+  delete window.PublicKeyCredential;
+  if (window.CredentialsContainer) {
+    var creds = CredentialsContainer.prototype;
+    ["get", "create"].forEach(function (name) {
+      var real = creds[name];
+      creds[name] = function (options) {
+        if (options && options.publicKey)
+          return Promise.reject(new DOMException("No passkeys here", "NotSupportedError"));
+        return real.apply(this, arguments);
+      };
+    });
+  }
+
   // ---- media: nothing plays or loads before a tap ------------------------
 
   // The engine refuses unmuted autoplay (--autoplay-policy=user-gesture-required)
