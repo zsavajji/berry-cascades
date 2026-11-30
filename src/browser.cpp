@@ -12,7 +12,11 @@
 #include <bb/cascades/Application>
 #include <bb/cascades/ForeignWindowControl>
 #include <bb/cascades/Image>
+#include <bb/cascades/ScreenIdleMode>
 #include <bb/cascades/Window>
+#include <bb/cascades/pickers/FilePicker>
+#include <bb/cascades/pickers/FilePickerMode>
+#include <bb/cascades/pickers/FileType>
 #include <bb/data/JsonDataAccess>
 #include <bb/system/Clipboard>
 #include <bb/system/InvokeManager>
@@ -172,6 +176,7 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     , m_historyIndex(-1)
     , m_selecting(false)
     , m_editing(false)
+    , m_fieldKind("text")
     , m_progress(0)
     , m_snapshotId(-1)
     , m_titleHeight(0)
@@ -188,6 +193,9 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     , m_keyboardHeight(0)
     , m_scrollVX(0)
     , m_scrollVY(0)
+    , m_filePicker(0)
+    , m_fileNodeId(0)
+    , m_keepAwake(false)
     , m_iconCount(0)
 {
     // Browser is made right after the Application, so this times the app's start.
@@ -251,6 +259,8 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     m_blocker = new Blocker(QCoreApplication::applicationDirPath() + "/blocklist.txt", logPath());
     m_blocker->moveToThread(&m_worker);
     connect(&m_worker, SIGNAL(finished()), m_blocker, SLOT(deleteLater()));
+    connect(m_blocker, SIGNAL(authRequired(QString, QString, QString)),
+            this, SLOT(loginRequested(QString, QString, QString)));
     m_worker.start();
     // Built on the worker while the app starts, not while the engine loads its first page.
     if (setting("adblock").toBool())
@@ -637,6 +647,8 @@ void Browser::engineFinished(int exitCode, QProcess::ExitStatus status)
     m_probe.stop();
     m_devtools->close();
     m_downloads->disconnectEngine();
+    m_authRequestId.clear();
+    setKeepAwake(false);
     if (m_stopping) {
         m_stopping = false;
         launch();
@@ -709,13 +721,19 @@ void Browser::attached()
     setEngineState("running");
     m_probe.start(kWatchMs);
     m_devtools->call("Page.enable");
+    // The page's file fields ask for files here (Page.fileChooserOpened)
+    // instead of the engine's own chooser, which it has none of on QNX.
+    QVariantMap intercept;
+    intercept["enabled"] = true;
+    m_devtools->call("Page.setInterceptFileChooserDialog", intercept);
     // With Berry's own blocker (on unless misc/berry-adblock.disable), the
     // EasyList and EasyPrivacy domains: content_shell takes no proxy script,
     // so the engine holds each request until the blocker lets it go. The
-    // blocker answers on the worker thread, over its own connection.
-    if (setting("adblock").toBool())
-        QMetaObject::invokeMethod(m_blocker, "attach", Qt::QueuedConnection,
-                                  Q_ARG(int, m_port), Q_ARG(QString, m_devtools->targetId()));
+    // blocker answers on the worker thread, over its own connection. It
+    // attaches with blocking off too: the page's HTTP logins come through it.
+    QMetaObject::invokeMethod(m_blocker, "attach", Qt::QueuedConnection,
+                              Q_ARG(int, m_port), Q_ARG(QString, m_devtools->targetId()),
+                              Q_ARG(bool, setting("adblock").toBool()));
     QVariantMap binding;
     binding["name"] = QString(kBinding);
     m_devtools->call("Runtime.addBinding", binding);
@@ -874,6 +892,7 @@ void Browser::protocolEvent(const QString &method, const QVariantMap &params)
             if (m_loading)
                 setProgress(qMax(m_progress, 0.3));
             m_historyTimer.start();
+            setKeepAwake(false);  // the old page's media is gone
             // A new document has no bindings until they are added again.
             QVariantMap binding;
             binding["name"] = QString(kBinding);
@@ -903,6 +922,21 @@ void Browser::protocolEvent(const QString &method, const QVariantMap &params)
             if (!json.hasError())
                 pageEvent(event.toMap());
         }
+    } else if (method == "Page.javascriptDialogOpening") {
+        // content_shell has no JS dialogs on QNX: the engine answered the page
+        // already, so only an alert's message is worth showing.
+        const QString type = params.value("type").toString();
+        if (type == "alert")
+            emit jsAlert(QUrl(params.value("url").toString()).host(), params.value("message").toString());
+        // Answered here too, so the page never hangs if a later engine stops
+        // suppressing dialogs. Today the engine refuses ("No dialog is showing").
+        QVariantMap answer;
+        answer["accept"] = type == "alert" || type == "beforeunload";
+        m_devtools->call("Page.handleJavaScriptDialog", answer);
+        log("page dialog: " + type + " (answered by the engine)");
+    } else if (method == "Page.fileChooserOpened") {
+        m_fileNodeId = params.value("backendNodeId").toInt();
+        emit filesAsked(params.value("mode").toString() == "selectMultiple");
     } else if (method == "Inspector.targetCrashed") {
         setLoading(false);
         emit message(tr("The page crashed. Reload to try again."));
@@ -931,15 +965,82 @@ void Browser::pageEvent(const QVariantMap &event)
         // Logged to tell why a field gets key events instead of typed text.
         const bool on = event.value("on").toBool();
         log(QString("focus: %1%2").arg(event.value("what").toString(), on ? ", typed as text" : ""));
-        if (on != m_editing) {
+        const QString kind = on ? event.value("kind").toString() : QString("text");
+        const QString enter = on ? event.value("enter").toString() : QString();
+        if (on != m_editing || kind != m_fieldKind || enter != m_fieldEnter) {
             m_editing = on;
+            m_fieldKind = kind;
+            m_fieldEnter = enter;
             emit editingChanged();
         }
     } else if (type == "scroll") {
         emit pageScrolled(event.value("down").toBool());
     } else if (type == "icon") {
         saveIcon(event.value("data").toString());
+    } else if (type == "media") {
+        setKeepAwake(event.value("playing").toBool());
     }
+}
+
+// The screen stays on while a video or audio plays, as in the stock browser.
+void Browser::setKeepAwake(bool keepAwake)
+{
+    if (keepAwake == m_keepAwake)
+        return;
+    m_keepAwake = keepAwake;
+    bb::cascades::Application::instance()->mainWindow()->setScreenIdleMode(
+        keepAwake ? bb::cascades::ScreenIdleMode::KeepAwake : bb::cascades::ScreenIdleMode::Normal);
+    log(keepAwake ? "screen kept on: media playing" : "screen idle: normal");
+}
+
+// The login of a page's server (Blocker's Fetch.authRequired), one prompt at a time.
+void Browser::loginRequested(const QString &requestId, const QString &origin, const QString &realm)
+{
+    if (!m_authRequestId.isEmpty()) {
+        QMetaObject::invokeMethod(m_blocker, "answerAuth", Qt::QueuedConnection,
+                                  Q_ARG(QString, requestId), Q_ARG(bool, false),
+                                  Q_ARG(QString, QString()), Q_ARG(QString, QString()));
+        return;
+    }
+    m_authRequestId = requestId;
+    emit loginAsked(QUrl(origin).host(), realm);
+}
+
+void Browser::answerLogin(bool provide, const QString &user, const QString &password)
+{
+    if (m_authRequestId.isEmpty())
+        return;
+    QMetaObject::invokeMethod(m_blocker, "answerAuth", Qt::QueuedConnection,
+                              Q_ARG(QString, m_authRequestId), Q_ARG(bool, provide),
+                              Q_ARG(QString, user), Q_ARG(QString, password));
+    m_authRequestId.clear();
+}
+
+// A page's file field: the system's picker, made when first needed.
+void Browser::openFilePicker(bool multiple)
+{
+    using namespace bb::cascades::pickers;
+    if (!m_filePicker) {
+        m_filePicker = new FilePicker(this);
+        m_filePicker->setType(FileType::Picture | FileType::Document | FileType::Music
+                              | FileType::Video | FileType::Other);
+        connect(m_filePicker, SIGNAL(fileSelected(QStringList)), this, SLOT(filesPicked(QStringList)));
+        connect(m_filePicker, SIGNAL(pickerClosed()), this, SIGNAL(filePickerClosed()));
+    }
+    m_filePicker->setMode(multiple ? FilePickerMode::PickerMultiple : FilePickerMode::Picker);
+    m_filePicker->open();
+}
+
+void Browser::filesPicked(const QStringList &files)
+{
+    QVariantList paths;
+    foreach (const QString &file, files)
+        paths << file;
+    QVariantMap params;
+    params["files"] = paths;
+    params["backendNodeId"] = m_fileNodeId;
+    m_devtools->call("DOM.setFileInputFiles", params);
+    log(QString("file field: %1 file(s) chosen").arg(files.size()));
 }
 
 void Browser::setLoading(bool loading)

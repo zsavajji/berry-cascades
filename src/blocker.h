@@ -11,7 +11,9 @@
 // The content blocklist, off the UI thread. Its own DevTools connection
 // pauses every request of the page (Fetch.enable) until it lets the request
 // go or fails it. It lives in Browser's worker thread, so the page's requests
-// never wait for the UI thread and the UI thread never parses them.
+// never wait for the UI thread and the UI thread never parses them. It also
+// carries the page's HTTP login challenges, which reach DevTools only for
+// requests that Fetch intercepts.
 class Blocker : public QObject
 {
     Q_OBJECT
@@ -22,12 +24,20 @@ public:
 
 public slots:
     // Attach to the page target (port, target id); a no-op if already
-    // attached or connecting to that target.
-    void attach(int port, const QString &targetId);
+    // attached or connecting to that target. block: filter requests with the
+    // blocklist; else only the pages themselves pause, for their logins.
+    void attach(int port, const QString &targetId, bool block);
+
+    // The user's answer to authRequired: credentials, or none to cancel.
+    void answerAuth(const QString &requestId, bool provide, const QString &user, const QString &password);
 
     // Reads the blocklist once. Browser calls it at app start, so the list is
     // built before the engine's first page and is ready when the blocker attaches.
     void load();
+
+signals:
+    // The page's server asks for a user name and password.
+    void authRequired(const QString &requestId, const QString &origin, const QString &realm);
 
 private slots:
     void attached();
@@ -40,6 +50,7 @@ private:
     QString m_listPath, m_logPath;
     QSet<QByteArray> m_blocklist;
     bool m_loaded;
+    bool m_block;
 };
 
 #endif

@@ -31,7 +31,10 @@ Page {
     // or it lists none: its actions stay on the page after it closes, and
     // their keys would take the typing.
     property bool menuKeys: menuOpen || dialogOpen
-    property string pending          // "menu" or "dialog" while a snapshot is taken
+    property string pending          // "menu", "dialog", "alert", "login" or "files" while a snapshot is taken
+    // A system dialog or picker from the page (alert, login, file field) is up.
+    property bool promptOpen: false
+    property bool filesMultiple: false   // the file field takes several files
     property bool snapshotShown: false   // browser.snapshotImage is the page
     property bool finding: false
     property bool typing: false
@@ -52,6 +55,7 @@ Page {
     property bool sheetOpen: bookmarksSheet.opened || historySheet.opened
                              || downloadsSheet.opened || settingsSheet.opened
     property bool covered: menuOpen || dialogOpen || sheetOpen || showSuggestions || editCovered
+                           || promptOpen
     property bool startPage: browser.url.indexOf("file://") == 0
     // What the long-press menu is about.
     property string menuLink
@@ -188,12 +192,12 @@ Page {
                     focusRetentionPolicyFlags: FocusRetentionPolicy.LoseToFocusable
                     verticalAlignment: VerticalAlignment.Bottom
                     horizontalAlignment: HorizontalAlignment.Fill
-                    inputMode: TextFieldInputMode.Text
+                    inputMode: page.fieldInputMode(browser.fieldKind)
                     input {
                         flags: TextInputFlag.AutoCapitalizationOff | TextInputFlag.AutoCorrectionOff
                                | TextInputFlag.PredictionOff | TextInputFlag.SpellCheckOff
                                | TextInputFlag.WordSubstitutionOff | TextInputFlag.AutoPeriodOff
-                        submitKey: SubmitKey.EnterKey
+                        submitKey: page.fieldSubmitKey(browser.fieldEnter)
                         submitKeyFocusBehavior: SubmitKeyFocusBehavior.Keep
                         onSubmitted: browser.sendKey(13)
                     }
@@ -234,8 +238,8 @@ Page {
                     horizontalAlignment: HorizontalAlignment.Fill
                     verticalAlignment: VerticalAlignment.Fill
                     scalingMethod: ScalingMethod.Fill
-                    visible: (page.menuOpen || page.dialogOpen || page.sheetOpen || page.editCovered)
-                             && page.snapshotShown
+                    visible: (page.menuOpen || page.dialogOpen || page.sheetOpen || page.editCovered
+                              || page.promptOpen) && page.snapshotShown
                     image: browser.snapshotImage
                     // Straight in place of the page, not faded in.
                     loadEffect: ImageViewLoadEffect.None
@@ -953,6 +957,24 @@ Page {
             // A message while one is still showing replaces it.
             autoUpdateEnabled: true
         },
+        // The page's alert(): only OK.
+        SystemDialog {
+            id: alertDialog
+            cancelButton.label: undefined
+            onFinished: page.promptOpen = false
+        },
+        // The page's HTTP login.
+        SystemCredentialsPrompt {
+            id: loginPrompt
+            title: qsTr("Log in")
+            includeRememberMe: false
+            includeShowPassword: true
+            onFinished: {
+                page.promptOpen = false
+                browser.answerLogin(result == SystemUiResult.ConfirmButtonSelection,
+                                    usernameEntry(), passwordEntry())
+            }
+        },
         // Sharing text from a button: set the data, and trigger once armed.
         Invocation {
             id: shareInvocation
@@ -969,6 +991,24 @@ Page {
             }
         }
     ]
+
+    // The keyboard and Enter key a page's field asks for (browser.fieldKind, fieldEnter).
+    function fieldInputMode(kind) {
+        return kind == "email" ? TextFieldInputMode.EmailAddress
+             : kind == "url" ? TextFieldInputMode.Url
+             : kind == "number" ? TextFieldInputMode.NumbersAndPunctuation
+             : kind == "tel" ? TextFieldInputMode.PhoneNumber
+             : TextFieldInputMode.Text
+    }
+
+    function fieldSubmitKey(enter) {
+        return enter == "go" ? SubmitKey.Go
+             : enter == "search" ? SubmitKey.Search
+             : enter == "send" ? SubmitKey.Send
+             : enter == "next" ? SubmitKey.Next
+             : enter == "done" ? SubmitKey.Done
+             : SubmitKey.EnterKey
+    }
 
     // The address as the stock bar shows it: no scheme, no "www.".
     function displayUrl(url) {
@@ -1115,6 +1155,34 @@ Page {
                 address.text = page.displayUrl(browser.url)
         })
         browser.contextMenu.connect(page.showMenu)
+        // The page's alert, login and file field open over a snapshot like the
+        // menus. One at a time: a page calling alert in a loop must not stack them.
+        browser.jsAlert.connect(function (site, text) {
+            if (page.promptOpen || page.pending != "")
+                return
+            alertDialog.title = site
+            alertDialog.body = text.substring(0, 2000)
+            page.pending = "alert"
+            browser.snapshot()
+        })
+        browser.loginAsked.connect(function (site, realm) {
+            if (page.promptOpen || page.pending != "") {
+                browser.answerLogin(false, "", "")
+                return
+            }
+            loginPrompt.body = qsTr("%1 asks for a user name and password.").arg(site)
+                               + (realm != "" ? "\n" + realm : "")
+            page.pending = "login"
+            browser.snapshot()
+        })
+        browser.filesAsked.connect(function (multiple) {
+            if (page.promptOpen || page.pending != "")
+                return
+            page.filesMultiple = multiple
+            page.pending = "files"
+            browser.snapshot()
+        })
+        browser.filePickerClosed.connect(function () { page.promptOpen = false })
         // Focusing may still move the cursor right away (never select the address
         // again from here: it leaves the keyboard unable to type at all). A cursor
         // put somewhere later is the user's, to edit.
@@ -1164,6 +1232,15 @@ Page {
                 page.openActions(actions)
             } else if (page.pending == "edit") {
                 page.editCovered = address.focused && ok
+            } else if (page.pending == "alert") {
+                page.promptOpen = true
+                alertDialog.show()
+            } else if (page.pending == "login") {
+                page.promptOpen = true
+                loginPrompt.show()
+            } else if (page.pending == "files") {
+                page.promptOpen = true
+                browser.openFilePicker(page.filesMultiple)
             }
             page.pending = ""
         })

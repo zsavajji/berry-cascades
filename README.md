@@ -52,6 +52,11 @@ bar and Cascades clips it where the bars lie over it.
   page's `<video>` and `<audio>` load nothing before that. Players that fetch
   their video with their own script (YouTube, many news sites) may still
   fetch its first seconds, but do not play it.
+- **HTTP login**: a server's user name and password request opens the
+  system's login prompt. It works with the blocker on or off: the app's
+  DevTools connection then pauses the page loads (and with the blocker on,
+  every request), because login requests reach DevTools only for paused ones.
+- **Uploads**: a page's file field opens the system's file picker.
 - **Find in page**, with the number of matches and previous/next.
 - **Paste** into the page's focused field (a button appears in the bar
   while one is focused).
@@ -104,7 +109,7 @@ The features beyond navigation follow
 [webmee](https://github.com/zsavajji/webmee)'s list (its Harmattan shell
 around WPE): search engines, history suggestions,
 long-press menus, downloads, content settings and storage.
-Not carried over: HTTP authentication and saved passwords, and page width.
+Not carried over: saved passwords, and page width.
 
 ## Speed
 
@@ -257,7 +262,8 @@ its newest megabyte.
   forces that back to false.
 - **Blocklist round trip.** Each request waits for the app's answer over
   DevTools, a few milliseconds while the app is responsive. With blocking off
-  in Settings, requests go straight out.
+  in Settings, requests go straight out, except each page's own load, which
+  pauses for HTTP logins.
 - **Size changes.** The engine cannot resize its window, so a new web view
   size (e.g. the action bar's) applies at the next engine restart.
   The keyboard covers the page instead of shrinking it; the bar rises

@@ -5,7 +5,7 @@ TARGET = chromeberry
 CONFIG += qt warn_on release
 QT += declarative network
 QT -= gui
-LIBS += -lbbcascades -lbbdata -lbbsystem -lbb -lbbutility -lbbdevice -lscreen -lbps
+LIBS += -lbbcascades -lbbcascadespickers -lbbdata -lbbsystem -lbb -lbbutility -lbbdevice -lscreen -lbps
 QMAKE_LFLAGS += -Wl,-rpath-link,$${QNX_DIR}/$${QNX_CPUDIR}/usr/lib/qt4/lib
 QMAKE_CXXFLAGS += -Wno-psabi -fstack-protector-strong
 # Every BB10 CPU has NEON; the snapshot's pixel swap uses it.

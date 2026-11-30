@@ -28,6 +28,14 @@ class InvokeRequest;
 }
 }
 
+namespace bb {
+namespace cascades {
+namespace pickers {
+class FilePicker;
+}
+}
+}
+
 class Blocker;
 class Downloads;
 class History;
@@ -54,6 +62,11 @@ class Browser : public QObject, public bb::AbstractBpsEventHandler
     Q_PROPERTY(bool selecting READ selecting NOTIFY selectionChanged)
     Q_PROPERTY(QString selectionText READ selectionText NOTIFY selectionChanged)
     Q_PROPERTY(bool editing READ editing NOTIFY editingChanged)
+    // What the focused page field wants of the keyboard: kind (text, email,
+    // url, number, tel, search) and the Enter key's label (go, search, send,
+    // next, done, or empty).
+    Q_PROPERTY(QString fieldKind READ fieldKind NOTIFY editingChanged)
+    Q_PROPERTY(QString fieldEnter READ fieldEnter NOTIFY editingChanged)
     Q_PROPERTY(QString searchName READ searchName NOTIFY searchChanged)
     // A file:// address of the page's icon, or empty.
     Q_PROPERTY(QString icon READ icon NOTIFY iconChanged)
@@ -87,6 +100,8 @@ public:
     bool selecting() const { return m_selecting; }
     QString selectionText() const { return m_selectionText; }
     bool editing() const { return m_editing; }
+    QString fieldKind() const { return m_fieldKind; }
+    QString fieldEnter() const { return m_fieldEnter; }
     QString searchName() const;
     QString icon() const { return m_icon; }
     QVariant snapshotImage() const { return m_snapshotImage; }
@@ -160,6 +175,14 @@ public:
     // the page's window clipped to match.
     Q_INVOKABLE void liftBars(int pixels);
 
+    // The page's login prompt (loginAsked) is answered here; with provide
+    // false it is cancelled.
+    Q_INVOKABLE void answerLogin(bool provide, const QString &user, const QString &password);
+
+    // The system's file picker for a page's file field (filesAsked); the files
+    // chosen go to the field, and filePickerClosed ends it either way.
+    Q_INVOKABLE void openFilePicker(bool multiple);
+
     // The engine's output and the app's own lines about it.
     Q_INVOKABLE QString logPath() const;
     Q_INVOKABLE QString logTail() const;
@@ -193,6 +216,13 @@ signals:
     void swipedDown();
     void keyboardHeightChanged();
     void hasTouchKeyboardChanged();
+    // The page called alert(); its site (host) and message.
+    void jsAlert(const QString &site, const QString &text);
+    // A server asks for a user name and password: its site (host) and realm.
+    void loginAsked(const QString &site, const QString &realm);
+    // A page's file field wants files.
+    void filesAsked(bool multiple);
+    void filePickerClosed();
 
 private slots:
     void launchIfIdle();
@@ -216,6 +246,8 @@ private slots:
     void glide();
     void fetchForDownload(const QString &id, const QString &url);
     void downloadsLog(const QString &line) { log("downloads: " + line); }
+    void loginRequested(const QString &requestId, const QString &origin, const QString &realm);
+    void filesPicked(const QStringList &files);
 
 private:
     // content_shell dies at once on SIGTERM and loses what it has not written yet (cookies go to disk in
@@ -226,6 +258,7 @@ private:
     void launch();
     void setEngineState(const QString &state);
     void setLoading(bool loading);
+    void setKeepAwake(bool keepAwake);
     void navigate(const QString &url);
     void pageEvent(const QVariantMap &event);
     int evaluate(const QString &expression, const QString &purpose);
@@ -285,6 +318,7 @@ private:
     bool m_selecting;
     QString m_selectionText;
     bool m_editing;
+    QString m_fieldKind, m_fieldEnter;
     QMap<int, QString> m_evaluations;
     QMap<int, QStringList> m_saves;   // "Save image" calls: {download id, stream}
 
@@ -315,6 +349,10 @@ private:
     // its own thread, on its own DevTools connection.
     QThread m_worker;
     Blocker *m_blocker;
+    QString m_authRequestId;   // the login prompt on screen, empty when none
+    bb::cascades::pickers::FilePicker *m_filePicker;
+    int m_fileNodeId;          // the file field that asked
+    bool m_keepAwake;
     QString m_icon;
     int m_iconCount;
 };
