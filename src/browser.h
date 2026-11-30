@@ -1,6 +1,7 @@
 #ifndef BERRY_BROWSER_H
 #define BERRY_BROWSER_H
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QMap>
 #include <QObject>
@@ -39,6 +40,12 @@ class FilePicker;
 class Blocker;
 class Downloads;
 class History;
+class SystemCursor;
+
+// The bar's `native` folder. The working directory is the app's sandbox both
+// as a plain executable and when /bin/cascades forks the app, where
+// applicationDirPath() is /bin.
+inline QString appDir() { return QDir::currentPath() + "/app/native"; }
 
 // The browser as QML sees it: starts the Chromium engine as a child process
 // whose window lands in the page's ForeignWindowControl, and drives it over
@@ -144,6 +151,12 @@ public:
     Q_INVOKABLE void endScroll();
     Q_INVOKABLE void noteTouchKeyboard();
 
+    // The trackpad as a pointer (Q20): Screen's own cursor moves over the page
+    // and its moves and presses reach the page as mouse events. Blocked while a
+    // menu, sheet or dialog covers the page, or the engine is not running.
+    Q_INVOKABLE void setPointerBlocked(bool blocked);
+    Q_INVOKABLE void syncTrackpadPointer();
+
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE void copySelection();
@@ -248,6 +261,9 @@ private slots:
     void downloadsLog(const QString &line) { log("downloads: " + line); }
     void loginRequested(const QString &requestId, const QString &origin, const QString &realm);
     void filesPicked(const QStringList &files);
+    void pointerLog(const QString &line) { log(line); }
+    void sendPointerMove();
+    void systemPointer(int x, int y, int buttons);
 
 private:
     // content_shell dies at once on SIGTERM and loses what it has not written yet (cookies go to disk in
@@ -281,6 +297,10 @@ private:
     void event(bps_event_t *event);
     QStringList engineArguments(const QString &startUrl) const;
     double cssPerWindowPixel() const;
+    screen_window_t pointerView(int size[2], int origin[2]);
+    void startCursor();
+    void stopCursor();
+    void pointerEvent(const QString &type, const QString &button, int buttons);
 
     History *m_history;
     Downloads *m_downloads;
@@ -355,6 +375,14 @@ private:
     bool m_keepAwake;
     QString m_icon;
     int m_iconCount;
+
+    // The trackpad's pointer, in window pixels inside the engine's window.
+    SystemCursor *m_cursor;
+    double m_pointerX, m_pointerY;   // -1 until first used
+    QTimer m_pointerMoveTimer;       // coalesces moves into one mouseMoved
+    bool m_pointerBlocked;
+    bool m_pointerPressed;
+    int m_clipTop, m_clipBottom;     // the part of the page the bars cover
 };
 
 #endif

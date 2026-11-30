@@ -3,7 +3,7 @@
     <id>io.github.zsavajji.chromeberry</id>
     <name>ChromeBerry</name>
     <versionNumber>0.6.0</versionNumber>
-    <buildId>78</buildId>
+    <buildId>89</buildId>
     <description>A Cascades web browser on Berry Browser's Chromium engine.</description>
     <author>zsavajji</author>
 
@@ -25,7 +25,8 @@
 
     <configuration name="Device-Release">
         <platformArchitecture>armle-v7</platformArchitecture>
-        <asset path="build/app/chromeberry" entry="true" type="Qnx/Elf">chromeberry</asset>
+        <!-- type="Qnx/Elf" is the execute bit; the entry point's type is below. -->
+        <asset entryPointId="ChromeBerry" path="build/app/libchromeberry.so" entry="true" type="Qnx/Elf">libchromeberry.so</asset>
         <!-- LD_PRELOADed into the engine: puts its window in this app's
              window group (shim/berry_embed.c). -->
         <asset path="build/lib/libberryembed.so" type="Qnx/Elf">lib/libberryembed.so</asset>
@@ -37,6 +38,13 @@
         <asset path="engine/libm.so.2" type="Qnx/Elf">engine/libm.so.2</asset>
         <asset path="engine/libasound.so.2" type="Qnx/Elf">engine/libasound.so.2</asset>
     </configuration>
+
+    <!-- The launcher forks /bin/cascades (Cascades and Qt already loaded) and
+         calls libchromeberry.so's main(). -->
+    <entryPoint id="ChromeBerry">
+        <name>ChromeBerry</name>
+        <entryPointType>Qnx/Cascades</entryPointType>
+    </entryPoint>
 
     <asset path="engine/content_shell.pak">engine/content_shell.pak</asset>
     <asset path="engine/shell_resources.pak">engine/shell_resources.pak</asset>
@@ -52,6 +60,7 @@
     <invoke-target id="io.github.zsavajji.chromeberry">
         <invoke-target-type>application</invoke-target-type>
         <invoke-target-name>ChromeBerry</invoke-target-name>
+        <entry-point-id>ChromeBerry</entry-point-id>
         <icon>
             <image>assets/icon/icon86.png</image>
             <image>assets/icon/icon90.png</image>

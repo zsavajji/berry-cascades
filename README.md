@@ -67,9 +67,12 @@ bar and Cascades clips it where the bars lie over it.
   system's indicator, holding them to lock, the symbol key's picker, a held
   key's accents and, on touch-only phones, the on-screen keyboard all work.
   Outside text boxes, keys go to the page as key events (Space scrolls).
-- **Trackpad and keyboard swipes** (Q20, Passport) scroll the page, as a
-  mouse wheel the engine scrolls off its main thread, and the page glides on
-  for a moment after the finger lifts.
+- **Trackpad and keyboard swipes**: the trackpad (Q20) moves BB10's own
+  cursor over the page, hovering and pressing like a mouse; touch still
+  scrolls, and Settings can switch back to scrolling with the trackpad.
+  Scrolling (also the Passport's keyboard swipes) is a mouse wheel the engine
+  scrolls off its main thread, and the page glides on for a moment after the
+  finger lifts.
 - **Downloads**: pages' downloads and saved images go to the shared
   Downloads folder; the Downloads sheet shows progress and opens files.
   Saved images are loaded by the engine (`Network.loadNetworkResource`):
@@ -158,6 +161,9 @@ engine build brings (ThinLTO, PGO).
   target (`Browser.setDownloadBehavior`), and writes saved images, which the
   engine loads for it.
 - `src/history.cpp` keeps the visited pages in `history.json`.
+- `src/pointer.cpp`: the cursor is Screen's own (an input session in pointer
+  mode); a never-drawn window of the app over the page catches its events and
+  passes every event on, and the app forwards them to the page over DevTools.
 - The engine's window is drawn above the Cascades window (Cascades shows
   through only where `Browser::setPageClip` cuts it, under the bars), so it
   is hidden while the menu, a sheet, a dialog or the suggestions are

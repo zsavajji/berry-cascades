@@ -56,6 +56,9 @@ Page {
                              || downloadsSheet.opened || settingsSheet.opened
     property bool covered: menuOpen || dialogOpen || sheetOpen || showSuggestions || editCovered
                            || promptOpen
+    onCoveredChanged: page.syncPointerBlocked()
+    // The trackpad moves the system cursor instead of scrolling; read again when Settings closes.
+    property bool trackpadPointer: browser.setting("trackpadPointer")
     property bool startPage: browser.url.indexOf("file://") == 0
     // What the long-press menu is about.
     property string menuLink
@@ -121,6 +124,14 @@ Page {
         // keyboard's touches are its own: the trackpad's handler never sees them.
         eventHandlers: [
             TrackpadHandler {
+                // With the pointer the trackpad is the page's: Cascades' own trackpad
+                // navigation moved the focus to the address bar at the bottom edge,
+                // and syncPageInput took it back. Our fields keep it for their cursor.
+                consumeTrackpadEvents: page.trackpadPointer && !address.focused && !findField.focused
+                                       ? ConsumeTrackpadEvent.Any : ConsumeTrackpadEvent.None
+                // While the system cursor is on, Screen turns the trackpad into the
+                // cursor and Cascades gets no trackpad events at all; when it does get
+                // them (the pointer is off, or the page is not up yet), they scroll.
                 onTrackpad: {
                     if (event.trackpadEventType == TrackpadEventType.Move
                             && browser.engineState == "running" && !page.covered)
@@ -930,6 +941,10 @@ Page {
         },
         Sheet {
             id: settingsSheet
+            onClosed: {
+                page.trackpadPointer = browser.setting("trackpadPointer")
+                browser.syncTrackpadPointer()
+            }
         },
         // Its 400 lines of controls are built on first open, not at every start.
         ComponentDefinition {
@@ -1088,6 +1103,11 @@ Page {
         browser.sendKey(k)
     }
 
+    // The pointer is ignored while the page is covered or not running.
+    function syncPointerBlocked() {
+        browser.setPointerBlocked(page.covered || browser.engineState != "running")
+    }
+
     // pageInput has the keyboard while a text box in the page has the focus
     // and no field of ours is in use; otherwise root has the focus.
     function syncPageInput() {
@@ -1145,6 +1165,8 @@ Page {
         downloads.message.connect(notify)
         browser.editingChanged.connect(page.syncPageInput)
         browser.engineStateChanged.connect(page.syncPageInput)
+        browser.engineStateChanged.connect(page.syncPointerBlocked)
+        page.syncPointerBlocked()
         browser.pageTouched.connect(function () {
             page.typing = false
             address.loseFocus()

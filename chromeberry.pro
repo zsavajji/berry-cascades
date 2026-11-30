@@ -1,8 +1,13 @@
-# A plain executable, as the entry point; cascades10.prf would make a
-# release build a shared library for the Cascades launcher instead.
-TEMPLATE = app
+# A shared object, the bar's Qnx/Cascades entry point: the launcher's
+# /bin/cascades (Cascades and Qt already loaded) forks, loads it and calls its
+# exported main(). A plain executable loaded about 100 libraries itself at
+# every start. `plugin`: one file, no version links (the packager drops them).
+TEMPLATE = lib
 TARGET = chromeberry
-CONFIG += qt warn_on release
+CONFIG += qt warn_on release plugin
+# Loaded into a process that already holds the system's libraries: our
+# references bind to our own definitions.
+QMAKE_LFLAGS += -Wl,-Bsymbolic
 QT += declarative network
 QT -= gui
 LIBS += -lbbcascades -lbbcascadespickers -lbbdata -lbbsystem -lbb -lbbutility -lbbdevice -lscreen -lbps
@@ -22,8 +27,8 @@ QMAKE_LINK = $$QMAKE_CXX
 QMAKE_CXXFLAGS += -std=gnu++11
 LIBS += -L$$(QNX_TARGET)/armle-v7/lib/gcc/4.6.3 -lcpp
 
-SOURCES += src/main.cpp src/browser.cpp src/devtools.cpp src/downloads.cpp src/history.cpp src/blocker.cpp
-HEADERS += src/browser.h src/devtools.h src/downloads.h src/history.h src/blocker.h
+SOURCES += src/main.cpp src/browser.cpp src/devtools.cpp src/downloads.cpp src/history.cpp src/blocker.cpp src/pointer.cpp
+HEADERS += src/browser.h src/devtools.h src/downloads.h src/history.h src/blocker.h src/pointer.h
 
 DESTDIR = app
 OBJECTS_DIR = obj
