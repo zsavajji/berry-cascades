@@ -12,7 +12,11 @@
 #include <bb/cascades/Application>
 #include <bb/cascades/ForeignWindowControl>
 #include <bb/cascades/Image>
+#include <bb/cascades/ScreenIdleMode>
 #include <bb/cascades/Window>
+#include <bb/cascades/pickers/FilePicker>
+#include <bb/cascades/pickers/FilePickerMode>
+#include <bb/cascades/pickers/FileType>
 #include <bb/data/JsonDataAccess>
 #include <bb/system/Clipboard>
 #include <bb/system/InvokeManager>
@@ -24,6 +28,8 @@
 #include <bb/utility/ImageConverter>
 #include <bps/virtualkeyboard.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <screen/screen.h>
 
 #include <arm_neon.h>
@@ -31,6 +37,7 @@
 #include "blocker.h"
 #include "downloads.h"
 #include "history.h"
+#include "pointer.h"
 
 namespace {
 
@@ -172,6 +179,7 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     , m_historyIndex(-1)
     , m_selecting(false)
     , m_editing(false)
+    , m_fieldKind("text")
     , m_progress(0)
     , m_snapshotId(-1)
     , m_titleHeight(0)
@@ -188,13 +196,23 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     , m_keyboardHeight(0)
     , m_scrollVX(0)
     , m_scrollVY(0)
+    , m_filePicker(0)
+    , m_fileNodeId(0)
+    , m_keepAwake(false)
     , m_iconCount(0)
+    , m_cursor(0)
+    , m_pointerX(-1)
+    , m_pointerY(-1)
+    , m_pointerBlocked(false)
+    , m_pointerPressed(false)
+    , m_clipTop(0)
+    , m_clipBottom(0)
 {
     // Browser is made right after the Application, so this times the app's start.
     m_appClock.start();
     subscribe(virtualkeyboard_get_domain());
     virtualkeyboard_request_events(0);
-    QFile script(QCoreApplication::applicationDirPath() + "/assets/page.js");
+    QFile script(appDir() + "/assets/page.js");
     if (script.open(QIODevice::ReadOnly))
         m_pageScript = QString::fromUtf8(script.readAll());
 
@@ -211,6 +229,9 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
     connect(&m_barsTimer, SIGNAL(timeout()), this, SLOT(stepBars()));
     m_glideTimer.setInterval(16);
     connect(&m_glideTimer, SIGNAL(timeout()), this, SLOT(glide()));
+    m_pointerMoveTimer.setSingleShot(true);
+    m_pointerMoveTimer.setInterval(33);
+    connect(&m_pointerMoveTimer, SIGNAL(timeout()), this, SLOT(sendPointerMove()));
     connect(&m_probe, SIGNAL(timeout()), this, SLOT(probeEngine()));
     m_historyTimer.setSingleShot(true);
     m_historyTimer.setInterval(150);
@@ -248,9 +269,11 @@ Browser::Browser(History *history, Downloads *downloads, QObject *parent)
 
     // The blocklist's parsing and its answer to every request of the page
     // run in a thread of their own, so the UI thread never waits on them.
-    m_blocker = new Blocker(QCoreApplication::applicationDirPath() + "/blocklist.txt", logPath());
+    m_blocker = new Blocker(appDir() + "/blocklist.txt", logPath());
     m_blocker->moveToThread(&m_worker);
     connect(&m_worker, SIGNAL(finished()), m_blocker, SLOT(deleteLater()));
+    connect(m_blocker, SIGNAL(authRequired(QString, QString, QString)),
+            this, SLOT(loginRequested(QString, QString, QString)));
     m_worker.start();
     // Built on the worker while the app starts, not while the engine loads its first page.
     if (setting("adblock").toBool())
@@ -354,7 +377,7 @@ void Browser::stopEngine()
 
 QString Browser::engineDir() const
 {
-    return QCoreApplication::applicationDirPath() + "/engine";
+    return appDir() + "/engine";
 }
 
 QString Browser::logPath() const
@@ -424,7 +447,7 @@ void Browser::launch()
     if (!env.value("LD_LIBRARY_PATH").isEmpty())
         libraryPath += ":" + env.value("LD_LIBRARY_PATH");
     env.insert("LD_LIBRARY_PATH", libraryPath);
-    env.insert("LD_PRELOAD", QCoreApplication::applicationDirPath() + "/lib/libberryembed.so");
+    env.insert("LD_PRELOAD", appDir() + "/lib/libberryembed.so");
     env.insert("QNX_CA_BUNDLE", dir + "/root_store.certs");
     env.insert("QNX_SCREEN_WIDTH", QString::number(renderWidth));
     env.insert("QNX_SCREEN_HEIGHT", QString::number(renderHeight));
@@ -485,7 +508,19 @@ void Browser::launch()
             .arg(m_width).arg(m_height).arg(renderWidth).arg(renderHeight)
             .arg(cores).arg(fps).arg(m_port).arg(env.value("BERRY_EMBED_GROUP")).arg(m_appClock.elapsed()));
     log("arguments: " + args.join(" "));
+    // The engine starts one priority step below the app (a spawned process takes
+    // the spawning thread's priority): while a page loads it fills both cores,
+    // and the app's thread (its UI, the trackpad's hover and clicks) waited its turn.
+    int policy = 0;
+    sched_param ours;
+    pthread_getschedparam(pthread_self(), &policy, &ours);
+    sched_param lower = ours;
+    lower.sched_priority = qMax(1, ours.sched_priority - 1);
+    const int lowerRc = pthread_setschedparam(pthread_self(), policy, &lower);
     m_engine->start(dir + "/content_shell.exe", args);
+    const int restoreRc = pthread_setschedparam(pthread_self(), policy, &ours);
+    log(QString("priority: app %1, engine %2 (rc %3 %4)").arg(ours.sched_priority)
+            .arg(getprio(m_engine->pid())).arg(lowerRc).arg(restoreRc));
 
     m_url = startUrl;
     m_title.clear();
@@ -637,6 +672,8 @@ void Browser::engineFinished(int exitCode, QProcess::ExitStatus status)
     m_probe.stop();
     m_devtools->close();
     m_downloads->disconnectEngine();
+    m_authRequestId.clear();
+    setKeepAwake(false);
     if (m_stopping) {
         m_stopping = false;
         launch();
@@ -709,13 +746,19 @@ void Browser::attached()
     setEngineState("running");
     m_probe.start(kWatchMs);
     m_devtools->call("Page.enable");
+    // The page's file fields ask for files here (Page.fileChooserOpened)
+    // instead of the engine's own chooser, which it has none of on QNX.
+    QVariantMap intercept;
+    intercept["enabled"] = true;
+    m_devtools->call("Page.setInterceptFileChooserDialog", intercept);
     // With Berry's own blocker (on unless misc/berry-adblock.disable), the
     // EasyList and EasyPrivacy domains: content_shell takes no proxy script,
     // so the engine holds each request until the blocker lets it go. The
-    // blocker answers on the worker thread, over its own connection.
-    if (setting("adblock").toBool())
-        QMetaObject::invokeMethod(m_blocker, "attach", Qt::QueuedConnection,
-                                  Q_ARG(int, m_port), Q_ARG(QString, m_devtools->targetId()));
+    // blocker answers on the worker thread, over its own connection. It
+    // attaches with blocking off too: the page's HTTP logins come through it.
+    QMetaObject::invokeMethod(m_blocker, "attach", Qt::QueuedConnection,
+                              Q_ARG(int, m_port), Q_ARG(QString, m_devtools->targetId()),
+                              Q_ARG(bool, setting("adblock").toBool()));
     QVariantMap binding;
     binding["name"] = QString(kBinding);
     m_devtools->call("Runtime.addBinding", binding);
@@ -874,6 +917,7 @@ void Browser::protocolEvent(const QString &method, const QVariantMap &params)
             if (m_loading)
                 setProgress(qMax(m_progress, 0.3));
             m_historyTimer.start();
+            setKeepAwake(false);  // the old page's media is gone
             // A new document has no bindings until they are added again.
             QVariantMap binding;
             binding["name"] = QString(kBinding);
@@ -903,6 +947,21 @@ void Browser::protocolEvent(const QString &method, const QVariantMap &params)
             if (!json.hasError())
                 pageEvent(event.toMap());
         }
+    } else if (method == "Page.javascriptDialogOpening") {
+        // content_shell has no JS dialogs on QNX: the engine answered the page
+        // already, so only an alert's message is worth showing.
+        const QString type = params.value("type").toString();
+        if (type == "alert")
+            emit jsAlert(QUrl(params.value("url").toString()).host(), params.value("message").toString());
+        // Answered here too, so the page never hangs if a later engine stops
+        // suppressing dialogs. Today the engine refuses ("No dialog is showing").
+        QVariantMap answer;
+        answer["accept"] = type == "alert" || type == "beforeunload";
+        m_devtools->call("Page.handleJavaScriptDialog", answer);
+        log("page dialog: " + type + " (answered by the engine)");
+    } else if (method == "Page.fileChooserOpened") {
+        m_fileNodeId = params.value("backendNodeId").toInt();
+        emit filesAsked(params.value("mode").toString() == "selectMultiple");
     } else if (method == "Inspector.targetCrashed") {
         setLoading(false);
         emit message(tr("The page crashed. Reload to try again."));
@@ -931,15 +990,82 @@ void Browser::pageEvent(const QVariantMap &event)
         // Logged to tell why a field gets key events instead of typed text.
         const bool on = event.value("on").toBool();
         log(QString("focus: %1%2").arg(event.value("what").toString(), on ? ", typed as text" : ""));
-        if (on != m_editing) {
+        const QString kind = on ? event.value("kind").toString() : QString("text");
+        const QString enter = on ? event.value("enter").toString() : QString();
+        if (on != m_editing || kind != m_fieldKind || enter != m_fieldEnter) {
             m_editing = on;
+            m_fieldKind = kind;
+            m_fieldEnter = enter;
             emit editingChanged();
         }
     } else if (type == "scroll") {
         emit pageScrolled(event.value("down").toBool());
     } else if (type == "icon") {
         saveIcon(event.value("data").toString());
+    } else if (type == "media") {
+        setKeepAwake(event.value("playing").toBool());
     }
+}
+
+// The screen stays on while a video or audio plays, as in the stock browser.
+void Browser::setKeepAwake(bool keepAwake)
+{
+    if (keepAwake == m_keepAwake)
+        return;
+    m_keepAwake = keepAwake;
+    bb::cascades::Application::instance()->mainWindow()->setScreenIdleMode(
+        keepAwake ? bb::cascades::ScreenIdleMode::KeepAwake : bb::cascades::ScreenIdleMode::Normal);
+    log(keepAwake ? "screen kept on: media playing" : "screen idle: normal");
+}
+
+// The login of a page's server (Blocker's Fetch.authRequired), one prompt at a time.
+void Browser::loginRequested(const QString &requestId, const QString &origin, const QString &realm)
+{
+    if (!m_authRequestId.isEmpty()) {
+        QMetaObject::invokeMethod(m_blocker, "answerAuth", Qt::QueuedConnection,
+                                  Q_ARG(QString, requestId), Q_ARG(bool, false),
+                                  Q_ARG(QString, QString()), Q_ARG(QString, QString()));
+        return;
+    }
+    m_authRequestId = requestId;
+    emit loginAsked(QUrl(origin).host(), realm);
+}
+
+void Browser::answerLogin(bool provide, const QString &user, const QString &password)
+{
+    if (m_authRequestId.isEmpty())
+        return;
+    QMetaObject::invokeMethod(m_blocker, "answerAuth", Qt::QueuedConnection,
+                              Q_ARG(QString, m_authRequestId), Q_ARG(bool, provide),
+                              Q_ARG(QString, user), Q_ARG(QString, password));
+    m_authRequestId.clear();
+}
+
+// A page's file field: the system's picker, made when first needed.
+void Browser::openFilePicker(bool multiple)
+{
+    using namespace bb::cascades::pickers;
+    if (!m_filePicker) {
+        m_filePicker = new FilePicker(this);
+        m_filePicker->setType(FileType::Picture | FileType::Document | FileType::Music
+                              | FileType::Video | FileType::Other);
+        connect(m_filePicker, SIGNAL(fileSelected(QStringList)), this, SLOT(filesPicked(QStringList)));
+        connect(m_filePicker, SIGNAL(pickerClosed()), this, SIGNAL(filePickerClosed()));
+    }
+    m_filePicker->setMode(multiple ? FilePickerMode::PickerMultiple : FilePickerMode::Picker);
+    m_filePicker->open();
+}
+
+void Browser::filesPicked(const QStringList &files)
+{
+    QVariantList paths;
+    foreach (const QString &file, files)
+        paths << file;
+    QVariantMap params;
+    params["files"] = paths;
+    params["backendNodeId"] = m_fileNodeId;
+    m_devtools->call("DOM.setFileInputFiles", params);
+    log(QString("file field: %1 file(s) chosen").arg(files.size()));
 }
 
 void Browser::setLoading(bool loading)
@@ -1194,7 +1320,7 @@ QString Browser::homeUrl() const
     const QString custom = fixUp(m_settings.value("homepage").toString());
     if (!custom.isEmpty())
         return custom;
-    return QUrl::fromLocalFile(QCoreApplication::applicationDirPath()
+    return QUrl::fromLocalFile(appDir()
                                + "/assets/start.html").toString()
         + "?engine=" + setting("search").toString();
 }
@@ -1366,6 +1492,8 @@ void Browser::event(bps_event_t *event)
 
 void Browser::setPageClip(int top, int bottom)
 {
+    m_clipTop = top;
+    m_clipBottom = bottom;
     bb::cascades::ForeignWindowControl *control = qobject_cast<bb::cascades::ForeignWindowControl *>(m_pageView);
     screen_window_t window = control ? control->windowHandle() : 0;
     if (!window)
@@ -1599,6 +1727,139 @@ void Browser::wheel(double dx, double dy)
     m_devtools->call("Input.dispatchMouseEvent", params);
 }
 
+// ---- the trackpad's pointer ----------------------------------------------
+
+// The engine's window, with its size and top left in window pixels; 0 if it
+// is not there. The pointer starts at the middle of the view.
+screen_window_t Browser::pointerView(int size[2], int origin[2])
+{
+    bb::cascades::ForeignWindowControl *control = qobject_cast<bb::cascades::ForeignWindowControl *>(m_pageView);
+    screen_window_t window = control ? control->windowHandle() : 0;
+    size[0] = size[1] = origin[0] = origin[1] = 0;
+    if (!window || !m_devtools->isAttached() || m_width <= 0)
+        return 0;
+    screen_get_window_property_iv(window, SCREEN_PROPERTY_SIZE, size);
+    screen_get_window_property_iv(window, SCREEN_PROPERTY_POSITION, origin);
+    if (m_pointerX < 0) {
+        m_pointerX = m_width / 2.0;
+        m_pointerY = size[1] / 2.0;
+    }
+    return window;
+}
+
+// The cursor's thread, over the engine's window; nothing if that is not there.
+void Browser::startCursor()
+{
+    if (m_cursor)
+        return;
+    int size[2], origin[2];
+    screen_window_t engine = pointerView(size, origin);
+    if (!engine)
+        return;
+    bb::cascades::Window *window = bb::cascades::Application::instance()->mainWindow();
+    int appSize[2] = {0, 0};
+    screen_get_window_property_iv(window->handle(), SCREEN_PROPERTY_BUFFER_SIZE, appSize);
+    int page[5] = {origin[0], origin[1], size[0], size[1], 0};
+    screen_get_window_property_iv(engine, SCREEN_PROPERTY_ZORDER, page + 4);
+    m_cursor = new SystemCursor(window->handle(), window->groupId().toUtf8(), appSize[0], appSize[1], page, this);
+    connect(m_cursor, SIGNAL(log(QString)), this, SLOT(pointerLog(QString)));
+    connect(m_cursor, SIGNAL(pointer(int, int, int)), this, SLOT(systemPointer(int, int, int)));
+    m_cursor->start();
+}
+
+// The thread ends the cursor's sessions: the trackpad is Cascades' again.
+void Browser::stopCursor()
+{
+    if (!m_cursor)
+        return;
+    m_cursor->stop();
+    m_cursor->wait(1000);
+    delete m_cursor;
+    m_cursor = 0;
+}
+
+// The pointer's place in CSS pixels, relative to the engine's window.
+void Browser::pointerEvent(const QString &type, const QString &button, int buttons)
+{
+    const double css = cssPerWindowPixel();
+    QVariantMap params;
+    params["type"] = type;
+    params["x"] = m_pointerX * css;
+    params["y"] = m_pointerY * css;
+    params["button"] = button;
+    params["buttons"] = buttons;
+    if (type != "mouseMoved")
+        params["clickCount"] = 1;
+    m_devtools->call("Input.dispatchMouseEvent", params);
+}
+
+void Browser::sendPointerMove()
+{
+    pointerEvent("mouseMoved", "none", m_pointerPressed ? 1 : 0);
+}
+
+void Browser::setPointerBlocked(bool blocked)
+{
+    if (blocked == m_pointerBlocked)
+        return;
+    m_pointerBlocked = blocked;
+    log(QString("pointer: %1").arg(blocked ? "blocked" : "allowed"));
+    if (blocked) {
+        m_pointerMoveTimer.stop();
+        if (m_pointerPressed) {
+            m_pointerPressed = false;
+            pointerEvent("mouseReleased", "left", 0);
+        }
+    } else if (setting("trackpadPointer").toBool() && setting("trackpadScroll").toBool() && hasTrackpad()) {
+        startCursor();   // the cursor is there before the first move
+    }
+}
+
+// Settings closed: the trackpad pointer starts or stops with its switch, so
+// turning it off gives the trackpad back to Cascades (plain scrolling).
+void Browser::syncTrackpadPointer()
+{
+    const bool on = setting("trackpadPointer").toBool() && setting("trackpadScroll").toBool() && hasTrackpad();
+    if (!on && m_cursor) {
+        log("pointer: switched off");
+        stopCursor();
+    } else if (on && !m_pointerBlocked && m_devtools->isAttached()) {
+        startCursor();
+    }
+}
+
+// Screen's cursor moved or pressed. Its events reach the page only while the
+// page is in front and the tip is over it; elsewhere Cascades has them.
+void Browser::systemPointer(int x, int y, int buttons)
+{
+    int size[2], origin[2];
+    if (m_pointerBlocked || !pointerView(size, origin))
+        return;
+    const double px = x - origin[0];
+    const double py = y - origin[1];
+    const bool overPage = px >= 0 && px < m_width && py >= m_clipTop && py < size[1] - m_clipBottom;
+    const bool down = buttons & SCREEN_LEFT_MOUSE_BUTTON;
+    if (!overPage && !m_pointerPressed)
+        return;
+    m_pointerX = qBound(0.0, px, double(m_width - 1));
+    m_pointerY = qBound(0.0, py, double(size[1] - 1));
+    if (down && !m_pointerPressed) {
+        m_pointerMoveTimer.stop();
+        sendPointerMove();
+        log(QString("pointer: click at %1,%2 css").arg(m_pointerX * cssPerWindowPixel())
+                .arg(m_pointerY * cssPerWindowPixel()));
+        m_pointerPressed = true;
+        pointerEvent("mousePressed", "left", 1);
+    } else if (!down && m_pointerPressed) {
+        m_pointerMoveTimer.stop();
+        sendPointerMove();
+        m_pointerPressed = false;
+        pointerEvent("mouseReleased", "left", 0);
+    } else if (!m_pointerMoveTimer.isActive()) {
+        m_pointerMoveTimer.start();
+    }
+}
+
 bool Browser::hasTrackpad() const
 {
     return bb::device::HardwareInfo().isTrackpadDevice();
@@ -1790,7 +2051,7 @@ QVariant Browser::setting(const QString &key) const
     if (key == "javascript" || key == "images" || key == "suggestions"
         || key == "mobileView" || key == "gpu" || key == "lowEnd" || key == "diskCache"
         || key == "serviceWorkers" || key == "privacyCuts" || key == "keyboardScroll" || key == "trackpadScroll"
-        || key == "jsSpeed")
+        || key == "trackpadPointer" || key == "jsSpeed")
         return m_settings.value(key, true).toBool();
     if (key == "search")
         return QString(searchEngine(m_settings.value(key, "duckduckgo").toString()).key);

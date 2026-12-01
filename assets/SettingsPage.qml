@@ -139,6 +139,12 @@ Page {
                     value: browser.setting("trackpadScrollSpeed")
                     onValueChanged: browser.setSetting("trackpadScrollSpeed", Math.round(value * 20) / 20)
                 }
+                CheckBox {
+                    visible: trackpadScroll.checked
+                    text: qsTr("Trackpad pointer (the system cursor; a press clicks)")
+                    checked: browser.setting("trackpadPointer")
+                    onCheckedChanged: browser.setSetting("trackpadPointer", checked)
+                }
             }
             CheckBox {
                 topMargin: 20

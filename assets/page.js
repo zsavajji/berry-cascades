@@ -5,7 +5,9 @@
 //   {t:"select", text}                text selection mode started
 //   {t:"selection", text}             the selection changed
 //   {t:"selectionEnd"}                selection mode ended in the page
-//   {t:"editing", on, what}           the focus moved; on: to an editable field
+//   {t:"editing", on, what, kind, enter}  the focus moved; on: to an editable field;
+//                                     kind: text|email|url|number|tel|search, enter: the Enter key's hint
+//   {t:"media", playing}              some video or audio started playing, or none does now
 //   {t:"scroll", down}                scrolled down (bars give way) or back up
 //   {t:"icon", data}                  the site's icon, a 64x64 PNG data: URL
 // Browser calls window.__berry.* through Runtime.evaluate.
@@ -124,6 +126,24 @@
       if (e.target instanceof HTMLMediaElement && !activated()) e.target.pause();
     }, true);
   }
+
+  // ---- media: the screen stays on while one plays -----------------------
+
+  // Browser keeps the screen awake while this says playing. Media events do
+  // not bubble, so capturing listeners on the document.
+  var mediaPlaying = false;
+  function updateMedia(e) {
+    if (!(e.target instanceof HTMLMediaElement)) return;
+    var found = document.querySelectorAll("video, audio"), playing = false;
+    for (var i = 0; i < found.length && !playing; i++)
+      playing = !found[i].paused && !found[i].ended;
+    if (playing === mediaPlaying) return;
+    mediaPlaying = playing;
+    report({t: "media", playing: playing});
+  }
+  ["playing", "pause", "ended", "emptied"].forEach(function (type) {
+    document.addEventListener(type, updateMedia, true);
+  });
 
   // ---- swipe to go back/forward ----------------------------------------
   // The engine turns a horizontal overscroll into Back/Forward unless the
@@ -442,11 +462,23 @@
         (el.isContentEditable ? "[contenteditable]" : "") +
         (root.host ? " in " + root.host.tagName : "")).toLowerCase();
   }
+  // The keyboard a field wants: inputmode first, else the input's type.
+  function fieldKind(el) {
+    if (!el || el.tagName !== "INPUT") return "text";
+    var k = (el.getAttribute("inputmode") || el.type || "").toLowerCase();
+    if (k === "numeric" || k === "decimal" || k === "number") return "number";
+    return ["email", "url", "tel", "search"].indexOf(k) >= 0 ? k : "text";
+  }
+  function enterHint(el) {
+    var hint = ((el && el.getAttribute && el.getAttribute("enterkeyhint")) || "").toLowerCase();
+    if (["go", "search", "send", "next", "done"].indexOf(hint) >= 0) return hint;
+    return fieldKind(el) === "search" ? "search" : "";
+  }
   function updateEditing() {
     var el = deepActive();
     if (el === focused) return;
     focused = el;
-    report({t: "editing", on: editable(el), what: describe(el)});
+    report({t: "editing", on: editable(el), what: describe(el), kind: fieldKind(el), enter: enterHint(el)});
   }
   document.addEventListener("focusin", updateEditing, true);
   document.addEventListener("focusout", function () { setTimeout(updateEditing, 0); }, true);

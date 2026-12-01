@@ -52,6 +52,11 @@ bar and Cascades clips it where the bars lie over it.
   page's `<video>` and `<audio>` load nothing before that. Players that fetch
   their video with their own script (YouTube, many news sites) may still
   fetch its first seconds, but do not play it.
+- **HTTP login**: a server's user name and password request opens the
+  system's login prompt. It works with the blocker on or off: the app's
+  DevTools connection then pauses the page loads (and with the blocker on,
+  every request), because login requests reach DevTools only for paused ones.
+- **Uploads**: a page's file field opens the system's file picker.
 - **Find in page**, with the number of matches and previous/next.
 - **Paste** into the page's focused field (a button appears in the bar
   while one is focused).
@@ -62,9 +67,12 @@ bar and Cascades clips it where the bars lie over it.
   system's indicator, holding them to lock, the symbol key's picker, a held
   key's accents and, on touch-only phones, the on-screen keyboard all work.
   Outside text boxes, keys go to the page as key events (Space scrolls).
-- **Trackpad and keyboard swipes** (Q20, Passport) scroll the page, as a
-  mouse wheel the engine scrolls off its main thread, and the page glides on
-  for a moment after the finger lifts.
+- **Trackpad and keyboard swipes**: the trackpad (Q20) moves BB10's own
+  cursor over the page, hovering and pressing like a mouse; touch still
+  scrolls, and Settings can switch back to scrolling with the trackpad.
+  Scrolling (also the Passport's keyboard swipes) is a mouse wheel the engine
+  scrolls off its main thread, and the page glides on for a moment after the
+  finger lifts.
 - **Downloads**: pages' downloads and saved images go to the shared
   Downloads folder; the Downloads sheet shows progress and opens files.
   Saved images are loaded by the engine (`Network.loadNetworkResource`):
@@ -104,7 +112,7 @@ The features beyond navigation follow
 [webmee](https://github.com/zsavajji/webmee)'s list (its Harmattan shell
 around WPE): search engines, history suggestions,
 long-press menus, downloads, content settings and storage.
-Not carried over: HTTP authentication and saved passwords, and page width.
+Not carried over: saved passwords, and page width.
 
 ## Speed
 
@@ -153,6 +161,9 @@ engine build brings (ThinLTO, PGO).
   target (`Browser.setDownloadBehavior`), and writes saved images, which the
   engine loads for it.
 - `src/history.cpp` keeps the visited pages in `history.json`.
+- `src/pointer.cpp`: the cursor is Screen's own (an input session in pointer
+  mode); a never-drawn window of the app over the page catches its events and
+  passes every event on, and the app forwards them to the page over DevTools.
 - The engine's window is drawn above the Cascades window (Cascades shows
   through only where `Browser::setPageClip` cuts it, under the bars), so it
   is hidden while the menu, a sheet, a dialog or the suggestions are
@@ -257,7 +268,8 @@ its newest megabyte.
   forces that back to false.
 - **Blocklist round trip.** Each request waits for the app's answer over
   DevTools, a few milliseconds while the app is responsive. With blocking off
-  in Settings, requests go straight out.
+  in Settings, requests go straight out, except each page's own load, which
+  pauses for HTTP logins.
 - **Size changes.** The engine cannot resize its window, so a new web view
   size (e.g. the action bar's) applies at the next engine restart.
   The keyboard covers the page instead of shrinking it; the bar rises
